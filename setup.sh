@@ -20,6 +20,12 @@ if ! command -v uv >/dev/null; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
+if ! command -v gcc >/dev/null || ! command -v python3-config >/dev/null; then
+  echo "Missing a C compiler or Python headers (Triton compiles small kernels at startup). Run this, then setup.sh again:" >&2
+  echo "  sudo apt update && sudo apt install -y build-essential python3-dev" >&2
+  exit 1
+fi
+
 uv venv --clear --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.lock
 .venv/bin/python -m conlang_rl.check

@@ -51,6 +51,7 @@ Linux, or Windows with WSL2 (Ubuntu):
   repository in your Linux home folder (`~/`), not under `/mnt/c`, which is much slower. The normal Windows NVIDIA
   driver provides the GPU inside WSL; don't install a Linux driver there.
 - **Driver:** NVIDIA 580 or newer (CUDA 13). Check with `nvidia-smi`.
+- **Compiler:** Triton builds small kernels at startup, so it needs gcc and the Python headers: `sudo apt install -y build-essential python3-dev`.
 
 ```bash
 git clone https://github.com/EastonSell/conlang-rl.git
