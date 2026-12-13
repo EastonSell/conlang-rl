@@ -15,6 +15,16 @@ def _chunk_logprobs(hidden: torch.Tensor, weight: torch.Tensor, targets: torch.T
     return logits.log_softmax(-1).gather(-1, targets[:, None]).squeeze(-1)
 
 
+def _fused_attention_works(device: torch.device, dtype: torch.dtype) -> bool:
+    """Whether SDPA runs forward and backward with the math kernel switched off."""
+    q = torch.randn(1, 16, 64, 128, device=device, dtype=dtype, requires_grad=True)
+    try:
+        torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True).sum().backward()
+        return True
+    except RuntimeError:
+        return False
+
+
 class Policy:
     def __init__(self, model_name: str, device: str, dtype: torch.dtype, *, lora_r: int = 32, lora_alpha: int = 64,
                  lr: float = 1e-5, warmup_steps: int = 3, adapter: str | None = None, grad_checkpointing: bool = True,
@@ -31,6 +41,9 @@ class Policy:
 
             sdpa_integration.use_gqa_in_sdpa = lambda *args, **kwargs: False
             torch.backends.cuda.enable_math_sdp(False)
+            if not _fused_attention_works(self.device, dtype):
+                torch.backends.cuda.enable_math_sdp(True)
+                print("No fused attention kernel for this GPU and dtype: using the math kernel, which needs more memory on long answers")
         self.tok = AutoTokenizer.from_pretrained(model_name)
         base = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype, attn_implementation="sdpa")
         base.config.use_cache = False
