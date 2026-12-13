@@ -1,0 +1,124 @@
+import math
+
+import pytest
+import torch
+
+from conlang_rl import conlang_gen as gen
+from conlang_rl.advantages import grpo_advantages, rank_advantages
+from conlang_rl.grad_ot import countsketch, ot_direction, scores
+from conlang_rl.grading import final_response, grade
+from conlang_rl.puzzles import BUCKETS, PuzzleStream
+
+
+# grading
+
+def test_final_response_cases():
+    assert final_response("<think>\nhm\n</think>\n\n<answer>x</answer>") == "\n\n<answer>x</answer>"
+    assert final_response("<think>\nstill going") is None  # cut off: no answer
+    assert final_response("<answer>x</answer>") == "<answer>x</answer>"  # no reasoning at all
+
+
+def test_grade_uses_reply_after_reasoning():
+    answers = ["The dogs sleep."]
+    assert grade("<think><answer>The dogs sleep.</answer></think>no tag", answers).correct is False
+    g = grade("<think>x</think><answer>wrong</answer> then <answer>the DOGS sleep</answer>", answers)
+    assert g.correct and g.answered and g.closed and g.predicted == "the DOGS sleep"
+    g = grade("<think>loop loop loop", answers)
+    assert not g.correct and not g.answered and not g.closed
+
+
+def test_grade_matches_generator_checker():
+    p = gen.build_puzzle(10**9 + 7, "grammar", "to_english", "latin")
+    reply = f"<answer>{p['answers'][0]}</answer>"
+    assert gen.check(p, reply) == grade("<think>r</think>" + reply, p["answers"]).correct is True
+    assert gen.check(p, "<answer>nope</answer>") == grade("<think>r</think><answer>nope</answer>", p["answers"]).correct is False
+
+
+# puzzle stream
+
+def test_stream_never_yields_test_typologies():
+    s = PuzzleStream(first_seed=5_000_000, rng_seed=1)
+    for p in s.sample(60):
+        full = gen.build_puzzle(p["seed"], *p["bucket"][:1], p["bucket"][2], p["bucket"][1])
+        assert full["split"] == "train" and full["id"] == p["puzzle_id"]
+        key = ("free" if full["typology"]["free_order"] else full["typology"]["order"], full["typology"]["case"])
+        assert key not in gen.HELD_OUT
+    assert s.skipped > 0  # some seeds were test typologies and were skipped
+
+
+def test_stream_is_deterministic_and_resumable():
+    a, b = PuzzleStream(rng_seed=3), PuzzleStream(rng_seed=3)
+    assert [p["puzzle_id"] for p in a.sample(5)] == [p["puzzle_id"] for p in b.sample(5)]
+    c = PuzzleStream(rng_seed=99)
+    c.load_state_dict(a.state_dict())
+    assert [p["puzzle_id"] for p in a.sample(5)] == [p["puzzle_id"] for p in c.sample(5)]
+
+
+def test_adaptive_weights_favor_half_solved():
+    s = PuzzleStream()
+    solved, half, never = BUCKETS[0], BUCKETS[1], BUCKETS[6]
+    s.update(solved, 1.0)
+    s.update(half, 0.5)
+    s.update(never, 0.0)
+    w = s.weights()
+    assert w[half] > w[solved] and w[half] > w[never] and w[never] > 0  # the floor keeps it in play
+
+
+# advantages
+
+def test_rank_advantages():
+    assert rank_advantages([0.0] * 8) == [0.0] * 8
+    a = rank_advantages([1, 1, 0, 0, 0, 0, 0, 0])
+    assert a[0] == a[1] > 0 > a[2] == a[7]  # tied correct answers share a rank; no single best, no doubling
+    one = rank_advantages([0, 0, 1, 0])
+    assert one[2] == pytest.approx(2 * 1.1503494, rel=1e-5)  # Phi^-1(3.5/4), doubled as the unique best
+
+
+def test_grpo_advantages():
+    a = grpo_advantages([1, 0, 0, 0])
+    assert sum(a) == pytest.approx(0) and a[0] == pytest.approx(math.sqrt(3))
+    assert grpo_advantages([0.5] * 4) == [0.0] * 4
+
+
+# Grad-OT
+
+def test_countsketch_is_fixed_and_keeps_angles():
+    torch.manual_seed(0)
+    x = [torch.randn(300, 700), torch.randn(5000)]
+    y = [t + 0.3 * torch.randn_like(t) for t in x]
+    sx, sy = countsketch(x, 512, seed=4), countsketch(y, 512, seed=4)
+    assert torch.equal(sx, countsketch(x, 512, seed=4))
+    true = torch.cat([t.flatten() for t in x]) @ torch.cat([t.flatten() for t in y]) / (
+        torch.cat([t.flatten() for t in x]).norm() * torch.cat([t.flatten() for t in y]).norm())
+    est = sx @ sy / (sx.norm() * sy.norm())
+    assert abs(float(true - est)) < 0.05
+
+
+def test_ot_direction_points_routine_to_creative():
+    torch.manual_seed(0)
+    a, b = torch.zeros(16), torch.zeros(16)
+    a[0], b[1] = 1, 1
+    routine = torch.nn.functional.normalize(a + 0.1 * torch.randn(29, 16), dim=1)
+    creative = torch.nn.functional.normalize(b + 0.1 * torch.randn(3, 16), dim=1)
+    v, w1 = ot_direction(routine, creative)
+    want = torch.nn.functional.normalize(b - a, dim=0)
+    assert float(v @ want) > 0.95 and 0.5 < w1 < 1.5
+
+
+def test_scores_zero_without_both_kinds():
+    sk = torch.nn.functional.normalize(torch.randn(6, 8), dim=1)
+    assert scores(sk, [True] * 6, [10] * 6) == ([0.0] * 6, {})
+    s, stats = scores(sk, [True, False, False, True, False, False], [5, 6, 7, 8, 9, 10])
+    assert len(s) == 6 and {"ot_w1", "ot_dcos"} <= set(stats)
+
+
+def test_benchmark_puzzles_are_all_held_out_typologies():
+    """The 240 benchmark puzzles come from test-split typologies, which the training stream never draws."""
+    pytest.importorskip("pandas")
+    from conlang_rl.puzzles import benchmark_puzzles
+
+    puzzles = benchmark_puzzles()
+    assert len(puzzles) == 240
+    for p in puzzles:
+        t = p["typology"]
+        assert ("free" if t["free_order"] else t["order"], t["case"]) in gen.HELD_OUT

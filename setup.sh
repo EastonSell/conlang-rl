@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# One-time setup: a Python 3.12 environment in .venv with the pinned packages, then a GPU check.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+if ! command -v nvidia-smi >/dev/null; then
+  echo "nvidia-smi not found. On Linux install the NVIDIA driver (580+); on Windows use WSL2 with the Windows NVIDIA driver." >&2
+  exit 1
+fi
+nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv
+
+if ! command -v uv >/dev/null; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.lock
+.venv/bin/python -m conlang_rl.check
+echo
+echo "Ready. Start training with:  .venv/bin/python -m conlang_rl.train --out runs/grpo"

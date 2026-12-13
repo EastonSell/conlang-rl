@@ -1,0 +1,103 @@
+"""Puzzles: an endless stream of fresh training puzzles from the generator, and the benchmark's 240."""
+from __future__ import annotations
+
+import hashlib
+import random
+
+from . import conlang_gen as gen
+
+MODES = ("grammar", "olympiad")
+SCRIPTS = ("latin", "hebrew", "arabic")
+DIRECTIONS = ("to_language", "to_english")
+BUCKETS = tuple((m, s, d) for m in MODES for s in SCRIPTS for d in DIRECTIONS)
+SCRIPT_SHARE = {"latin": 0.5, "hebrew": 0.25, "arabic": 0.25}  # as in the benchmark: 120 / 60 / 60 puzzles
+
+BENCHMARK_REPO = "EastonS/conlang-translation-puzzles"
+BENCHMARK_REVISION = "87abf8ca7c23e6f0133f7384c84ba24e01374a7e"
+BENCHMARK_FILE = "data/test-00000-of-00001.parquet"
+PER_CELL = {"latin": 30, "hebrew": 15, "arabic": 15}
+SAMPLE_SALT = "conlang-kaggle-v1"
+
+
+def bucket_name(bucket) -> str:
+    return "/".join(bucket)
+
+
+def parse_bucket(name: str) -> tuple[str, str, str]:
+    mode, script, direction = name.split("/")
+    return mode, script, direction
+
+
+class PuzzleStream:
+    """Fresh puzzles from the generator, never of a test-split typology (the benchmark's), drawn by bucket.
+
+    A bucket is (mode, script, direction). With adaptive=True a bucket's weight is its base share times
+    p(1-p) + floor, where p is its recent pass rate: puzzles the model always or never solves give GRPO no
+    signal, so the stream leans toward the ones it half-solves, and the floor keeps every bucket in play.
+    """
+
+    def __init__(self, first_seed: int = 10**9, adaptive: bool = True, floor: float = 0.05, ema: float = 0.2,
+                 rng_seed: int = 0, mix: dict | None = None):
+        self.next_seed = first_seed
+        self.adaptive, self.floor, self.ema = adaptive, floor, ema
+        self.base = dict(mix) if mix else {b: SCRIPT_SHARE[b[1]] / 4 for b in BUCKETS}
+        self.pass_rate: dict[tuple, float | None] = {b: None for b in self.base}
+        self.rng = random.Random(rng_seed)
+        self.skipped = 0  # seeds that gave no puzzle or a test-split typology
+
+    def weights(self) -> dict[tuple, float]:
+        out = {}
+        for b, share in self.base.items():
+            p = self.pass_rate[b]
+            out[b] = share * ((0.25 if p is None else p * (1 - p)) + self.floor) if self.adaptive else share
+        return out
+
+    def build(self, bucket) -> dict:
+        mode, script, direction = bucket
+        while True:
+            seed = self.next_seed
+            self.next_seed += 1
+            puzzle = gen.build_puzzle(seed, mode, direction, script)
+            if puzzle is None or puzzle["split"] != "train":
+                self.skipped += 1
+                continue
+            return {"puzzle_id": puzzle["id"], "seed": seed, "bucket": bucket, "prompt": puzzle["prompt"],
+                    "answers": list(puzzle["answers"])}
+
+    def sample(self, n: int) -> list[dict]:
+        w = self.weights()
+        buckets = list(w)
+        chosen = self.rng.choices(buckets, weights=[w[b] for b in buckets], k=n)
+        return [self.build(b) for b in chosen]
+
+    def update(self, bucket, rate: float) -> None:
+        p = self.pass_rate[bucket]
+        self.pass_rate[bucket] = rate if p is None else (1 - self.ema) * p + self.ema * rate
+
+    def state_dict(self) -> dict:
+        version, state, gauss = self.rng.getstate()
+        return {"next_seed": self.next_seed, "skipped": self.skipped, "rng": [version, list(state), gauss],
+                "pass_rate": {bucket_name(b): p for b, p in self.pass_rate.items()}}
+
+    def load_state_dict(self, s: dict) -> None:
+        self.next_seed, self.skipped = s["next_seed"], s["skipped"]
+        version, state, gauss = s["rng"]
+        self.rng.setstate((version, tuple(state), gauss))
+        self.pass_rate.update({parse_bucket(k): v for k, v in s["pass_rate"].items()})
+
+
+def benchmark_puzzles() -> list[dict]:
+    """The 240 puzzles of the Kaggle task, drawn from the dataset's test split exactly as the task draws them."""
+    import pandas as pd
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(BENCHMARK_REPO, BENCHMARK_FILE, repo_type="dataset", revision=BENCHMARK_REVISION)
+    test = pd.read_parquet(path)
+    rank = test["id"].map(lambda i: hashlib.sha256(f"{SAMPLE_SALT}:{i}".encode()).hexdigest())
+    test = test.assign(_rank=rank).sort_values(["script", "mode", "direction", "_rank"])
+    sample = pd.concat(cell.head(PER_CELL[script]) for (script, _, _), cell in test.groupby(["script", "mode", "direction"], sort=True))
+    puzzles = [{"puzzle_id": r["id"], "script": r["script"], "mode": r["mode"], "direction": r["direction"],
+                "prompt": r["prompt"], "answers": list(r["answers"]), "typology": r["typology"]}
+               for r in sample.to_dict("records")]
+    assert len(puzzles) == 240 and len({p["puzzle_id"] for p in puzzles}) == 240
+    return puzzles

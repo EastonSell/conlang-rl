@@ -1,0 +1,7 @@
+vllm==0.35.0
+peft==0.22.0
+scipy
+pandas
+pyarrow
+huggingface_hub
+pytest
