@@ -3,6 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "This is Windows (Git Bash), and vLLM only runs on Linux. Type  wsl  to open Linux, then run setup.sh there." >&2
+    exit 1;;
+esac
+
 if ! command -v nvidia-smi >/dev/null; then
   echo "nvidia-smi not found. On Linux install the NVIDIA driver (580+); on Windows use WSL2 with the Windows NVIDIA driver." >&2
   exit 1
@@ -14,7 +20,7 @@ if ! command -v uv >/dev/null; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-uv venv --python 3.12 .venv
+uv venv --clear --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.lock
 .venv/bin/python -m conlang_rl.check
 echo
