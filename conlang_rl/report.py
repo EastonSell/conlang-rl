@@ -26,15 +26,19 @@ def main(argv=None) -> None:
                 for m in metrics
                 if (m.get("tokens_per_second") is not None or m.get("gen_tok_s") is not None)
             ]
-            ent_vals = [m["entropy_est"] for m in last if m.get("entropy_est") is not None]
+            nll_vals = [
+                m["mean_nll"] if "mean_nll" in m else m.get("entropy_est")
+                for m in last
+                if (m.get("mean_nll") is not None or m.get("entropy_est") is not None)
+            ]
             speed_str = f", avg {statistics.fmean(tok_s_vals):,.0f} tok/s" if tok_s_vals else ""
-            ent_str = f", H {statistics.fmean(ent_vals):.2f}" if ent_vals else ""
+            nll_str = f", nll {statistics.fmean(nll_vals):.2f}" if nll_vals else ""
             print(
                 f"training: {metrics[-1]['step']} steps ({total_hrs:.2f}h{speed_str}); "
                 f"first {len(first)} -> last {len(last)} steps: "
                 f"pass {statistics.fmean(m['pass_rate'] for m in first):.3f} -> {statistics.fmean(m['pass_rate'] for m in last):.3f}, "
                 f"cut off {statistics.fmean(m['cut_off'] for m in first):.3f} -> {statistics.fmean(m['cut_off'] for m in last):.3f}, "
-                f"{statistics.fmean(m['mean_tokens'] for m in last):,.0f} tok/ans{ent_str}"
+                f"{statistics.fmean(m['mean_tokens'] for m in last):,.0f} tok/ans{nll_str}"
             )
         evals = sorted((run / "eval").glob("step_*.json"), key=lambda p: int(p.stem.split("_")[1]))
         inline_evals = sorted((run / "eval_inline").glob("step_*.json"), key=lambda p: int(p.stem.split("_")[1]))

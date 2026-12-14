@@ -382,9 +382,10 @@ def test_hf_engine_eos_guards_unk_and_list_eos():
         def convert_tokens_to_ids(self, tok):
             return 0  # would return unk_token_id if called unguarded
 
-    eng = HFEngine(SimpleNamespace(tok=FakeTok()))
+    fake_model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2, 107]))
+    eng = HFEngine(SimpleNamespace(tok=FakeTok(), model=fake_model))
     eos, pad = eng._eos_and_pad()
-    assert eos == {2, 99} and pad == 2
+    assert eos == {2, 99, 107} and pad == 2
 
 
 def test_hf_batched_left_padded_generation(tiny_model):
@@ -459,5 +460,12 @@ def test_clipped_multi_epoch_update(tiny_model):
     with torch.no_grad():
         after = pol.completion_logprobs(ids1, n1).sum().item()
     assert stats["stepped"]
-    assert {"clip_frac", "approx_kl", "entropy_est"} <= set(stats)
+    assert {"clip_frac", "approx_kl", "mean_nll"} <= set(stats)
     assert after > before
+
+    pol0 = Policy(str(tiny_model), "cpu", torch.float32, lr=0.0, warmup_steps=1, sketch_layers=2)
+    ids = torch.tensor(pol0.chat_ids("hello") + [11, 22, 33, 44, 55, 66])
+    n = len(ids) - 6
+    nll_masked = pol0.update([(ids, n, 1.0, torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0]))])["mean_nll"]
+    nll_short = pol0.update([(ids[:-3], n, 1.0)])["mean_nll"]
+    assert abs(nll_masked - nll_short) < 1e-4

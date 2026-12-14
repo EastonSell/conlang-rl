@@ -270,7 +270,7 @@ class Policy:
                         ref_logps = [self.completion_logprobs(ids, n_prompt).detach() for ids, n_prompt, _, _, _ in norm_items]
 
         mb_size = (len(norm_items) + n_mb - 1) // n_mb
-        pg_sum = kl_sum = ent_sum = approx_kl_sum = 0.0
+        pg_sum = kl_sum = nll_sum = approx_kl_sum = 0.0
         clip_num = tok_total = 0.0
         grad_norms: list[float] = []
         any_stepped = False
@@ -284,8 +284,8 @@ class Policy:
                     ids, n_prompt, adv, mask, active = norm_items[idx]
                     logp = self.completion_logprobs(ids, n_prompt)
                     with torch.no_grad():
-                        ent_tok = -logp.detach()
-                        ent_sum += float((ent_tok * mask).sum() if mask is not None else ent_tok.sum())
+                        nll_tok = -logp.detach()
+                        nll_sum += float((nll_tok * mask).sum() if mask is not None else nll_tok.sum())
                         tok_total += active
                     if use_clip:
                         old = old_logps[idx]
@@ -332,7 +332,7 @@ class Policy:
             "grad_norm": sum(grad_norms) / max(1, len(grad_norms)),
             "stepped": any_stepped,
             "lr": self.sched.get_last_lr()[0],
-            "entropy_est": round(ent_sum / max(1.0, tok_total), 4),
+            "mean_nll": round(nll_sum / max(1.0, tok_total), 4),
         }
         if use_clip:
             out["clip_frac"] = round(clip_num / max(1.0, tok_total), 4)

@@ -235,11 +235,13 @@ class HFEngine(Engine):
     def _eos_and_pad(self) -> tuple[set[int], int]:
         tok = self.policy.tok
         eos: set[int] = set()
-        if tok.eos_token_id is not None:
-            if isinstance(tok.eos_token_id, (list, tuple, set)):
-                eos.update(int(t) for t in tok.eos_token_id if t is not None)
-            else:
-                eos.add(int(tok.eos_token_id))
+        gen_eos = getattr(getattr(getattr(self.policy, "model", None), "generation_config", None), "eos_token_id", None)
+        for src in (tok.eos_token_id, gen_eos):
+            if src is not None:
+                if isinstance(src, (list, tuple, set)):
+                    eos.update(int(t) for t in src if t is not None)
+                else:
+                    eos.add(int(src))
         vocab = tok.get_vocab()
         if "<|im_end|>" in vocab:
             im_end = tok.convert_tokens_to_ids("<|im_end|>")

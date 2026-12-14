@@ -512,7 +512,7 @@ def _run_main(args, out: Path) -> None:
                     + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
                     + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
             if upd.get("stepped"):
-                line += f" | pg {upd['pg_loss']:+.4f} | H {upd['entropy_est']:.2f} | gnorm {upd['grad_norm']:.3f}"
+                line += f" | pg {upd['pg_loss']:+.4f} | nll {upd['mean_nll']:.2f} | gnorm {upd['grad_norm']:.3f}"
             if ot_stats:
                 line += f" | W1 {ot_stats['ot_w1']:.3f} dcos {ot_stats['ot_dcos']:+.3f}"
             line += (f" | gen {fmt_min(t_gen)} ({m['tokens_per_second']:,} tok/s) train {fmt_min(t_train)}"
