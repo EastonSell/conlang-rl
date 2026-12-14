@@ -168,14 +168,17 @@ memory held by Windows. Step 1 of each run:
 | now, 4,096-token budget | 83% | 77,396 | 3.6 min | 1,777 | 14 of 16 | 5.3 min |
 | now, 3,072-token budget | 83% | 77,813 | 2.6 min | 2,118 | 15 of 16 | 4.1 min |
 | now, 4,096-token budget, `--kv-cache-dtype fp8` | 83% | 141,553 | 1.9 min | 3,354 | 11 of 16 | 3.4 min |
+| now, defaults (3,072-token budget, fp8, loops stopped, bucket priors) | | 140,369 | 1.3 min | 3,537 | 14 of 16 | 2.5 min |
 
-The defaults now combine the 3,072-token budget with fp8, which was measured only separately. In a sampling-only
-test of 256 answers (32 puzzles x 8, 4,096 tokens), fp8 gave 4,076 tokens/s against 2,097 and the same pass rate
-within noise, and stopping looping answers ended 25 of them early, none of which were right.
+That last row is `python -m conlang_rl.train --out runs/check` with nothing else set. Its step 1 had 16% right
+answers, against 0.8% in the first row; part of that comes from the bucket priors drawing more of the puzzles the
+model can solve. In a sampling-only test of 256 answers (32 puzzles x 8, 4,096 tokens), fp8 gave 4,076 tokens/s
+against 2,097 with the same pass rate within noise, and stopping looping answers ended 25 of them early, none of
+which were right.
 
 The trainer itself peaks at about 5 GB. Each new token reads the stored context of every answer in progress, so
-speed depends mostly on how long the answers are; that is why the shorter budget and stopping looping answers help
-most. Steps with `--method grad-ot` take longer: one extra backward pass per answer for the gradient sketches.
+speed depends mostly on how many bytes those contexts take: fp8 halves them, and the shorter budget and stopping
+looping answers shorten them. Steps with `--method grad-ot` take longer: one extra backward pass per answer for the gradient sketches.
 
 On a Kaggle T4 the same changes made no difference: vLLM has no fast attention kernel for that GPU, so it is limited
 by computation, not memory.
