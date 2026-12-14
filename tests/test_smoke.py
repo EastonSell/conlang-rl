@@ -243,8 +243,13 @@ def test_sketch_without_checkpointing_matches_baseline(tiny_model):
 
 
 def test_inline_eval(tiny_model, tmp_path, monkeypatch):
+    import os
+    import signal
+    import sys
     from conlang_rl import train
     from conlang_rl.grading import Grade
+
+    assert train.parse_args(["--out", "x"]).eval_limit == 64
 
     fake_bench = [
         {"puzzle_id": "b1", "mode": "grammar", "script": "latin", "direction": "to_english", "prompt": "p1", "answers": ["a1"]},
@@ -257,10 +262,37 @@ def test_inline_eval(tiny_model, tmp_path, monkeypatch):
     train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
                 "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
                 "--answer-tokens", "0", "--eval-every", "1", "--eval-limit", "2", "--eval-max-tokens", "6", "--ot-layers", "2"])
-    assert (out / "eval" / "step_0.json").exists()
-    assert (out / "eval" / "step_1.json").exists()
-    s1 = json.loads((out / "eval" / "step_1.json").read_text())
+    assert not (out / "eval").exists()
+    assert (out / "eval_inline" / "step_0.json").exists()
+    assert (out / "eval_inline" / "step_1.json").exists()
+    s1 = json.loads((out / "eval_inline" / "step_1.json").read_text())
     assert s1["accuracy"] == 1.0 and s1["puzzles"] == 2 and s1["inline"] is True
+    assert s1["max_tokens"] == 6 and s1["kv_cache_dtype"] == "hf"
+
+    # Exception inside inline eval must not abort training
+    from conlang_rl.rollout import HFEngine
+    monkeypatch.setattr(HFEngine, "generate_eval", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    out2 = tmp_path / "run_eval_err"
+    train.main(["--model", str(tiny_model), "--out", str(out2), "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--eval-every", "1", "--eval-limit", "2", "--eval-max-tokens", "6", "--ot-layers", "2"])
+    assert (out2 / "checkpoints" / "step_1" / "state.json").exists()
+
+    # SIGINT during inline eval after step 1 saves checkpoint even with --save-every 10
+    if sys.platform != "win32":
+        def sig_eval(self, *a, **kw):
+            os.kill(os.getpid(), signal.SIGINT)
+            raise RuntimeError("interrupted eval")
+
+        monkeypatch.setattr(HFEngine, "generate_eval", sig_eval)
+        out3 = tmp_path / "run_eval_sig"
+        (out3 / "eval_inline").mkdir(parents=True)
+        (out3 / "eval_inline" / "step_0.json").write_text("{}")  # skip step-0 eval so SIGINT hits on step 1
+        train.main(["--model", str(tiny_model), "--out", str(out3), "--engine", "hf", "--device", "cpu",
+                    "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                    "--answer-tokens", "0", "--save-every", "10", "--eval-every", "1", "--eval-limit", "2",
+                    "--eval-max-tokens", "6", "--ot-layers", "2"])
+        assert (out3 / "checkpoints" / "step_1" / "state.json").exists()
 
 
 def test_no_grad_checkpointing_flag():

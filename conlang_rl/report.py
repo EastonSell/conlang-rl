@@ -37,21 +37,34 @@ def main(argv=None) -> None:
                 f"{statistics.fmean(m['mean_tokens'] for m in last):,.0f} tok/ans{ent_str}"
             )
         evals = sorted((run / "eval").glob("step_*.json"), key=lambda p: int(p.stem.split("_")[1]))
-        if not evals:
+        inline_evals = sorted((run / "eval_inline").glob("step_*.json"), key=lambda p: int(p.stem.split("_")[1]))
+        if not evals and not inline_evals:
             print("no benchmark scores yet (run conlang_rl.evaluate --watch on this run, or pass --eval-every)")
             continue
-        parsed = [(int(e.stem.split("_")[1]), json.loads(e.read_text())) for e in evals]
-        best_step = max(parsed, key=lambda x: x[1]["accuracy"])[0]
-        print("| step | accuracy | grammar | olympiad | latin | hebrew | arabic | answered | cut off | n |")
-        print("|---|---|---|---|---|---|---|---|---|---|")
-        for step_n, s in parsed:
-            bm, bs = s["by_mode"], s["by_script"]
-            mark = " *" if step_n == best_step and len(parsed) > 1 else ""
-            print(
-                f"| {step_n}{mark} | {s['accuracy']:.3f} ± {s['ci95']:.3f} | {bm.get('grammar', 0):.3f} | {bm.get('olympiad', 0):.3f} | "
-                f"{bs.get('latin', 0):.3f} | {bs.get('hebrew', 0):.3f} | {bs.get('arabic', 0):.3f} | "
-                f"{s['answered']:.2f} | {s['cut_off']:.2f} | {s.get('puzzles', 240)} |"
-            )
+        if evals:
+            parsed = [(int(e.stem.split("_")[1]), json.loads(e.read_text())) for e in evals]
+            best_step = max(parsed, key=lambda x: x[1]["accuracy"])[0]
+            print("| step | accuracy | grammar | olympiad | latin | hebrew | arabic | answered | cut off | n |")
+            print("|---|---|---|---|---|---|---|---|---|---|")
+            for step_n, s in parsed:
+                bm, bs = s["by_mode"], s["by_script"]
+                mark = " *" if step_n == best_step and len(parsed) > 1 else ""
+                print(
+                    f"| {step_n}{mark} | {s['accuracy']:.3f} ± {s['ci95']:.3f} | {bm.get('grammar', 0):.3f} | {bm.get('olympiad', 0):.3f} | "
+                    f"{bs.get('latin', 0):.3f} | {bs.get('hebrew', 0):.3f} | {bs.get('arabic', 0):.3f} | "
+                    f"{s['answered']:.2f} | {s['cut_off']:.2f} | {s.get('puzzles', 240)} |"
+                )
+        if inline_evals:
+            print("\ninline eval (separate protocol from benchmark eval):")
+            print("| step | accuracy | n | max_tokens | kv | answered | cut off |")
+            print("|---|---|---|---|---|---|---|")
+            for e in inline_evals:
+                s = json.loads(e.read_text())
+                step_n = int(e.stem.split("_")[1])
+                print(
+                    f"| {step_n} | {s['accuracy']:.3f} ± {s['ci95']:.3f} | {s.get('puzzles', '?')} | "
+                    f"{s.get('max_tokens', '?')} | {s.get('kv_cache_dtype', '?')} | {s['answered']:.2f} | {s['cut_off']:.2f} |"
+                )
 
 
 if __name__ == "__main__":

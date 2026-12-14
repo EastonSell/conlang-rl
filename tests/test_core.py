@@ -134,12 +134,12 @@ def test_stratified_benchmark_sample():
         for _ in range(n_cell):
             synthetic.append({"puzzle_id": f"p{idx}", "mode": m, "script": s, "direction": d})
             idx += 1
-    sub = stratified_benchmark_sample(synthetic, 60)
-    assert len(sub) == 60
-    assert len({p["puzzle_id"] for p in sub}) == 60
+    sub = stratified_benchmark_sample(synthetic, 64)
+    assert len(sub) == 64
+    assert len({p["puzzle_id"] for p in sub}) == 64
     cells = {(p["mode"], p["script"], p["direction"]) for p in sub}
     assert len(cells) == len(BUCKETS)
-    assert sum(1 for p in sub if p["script"] == "latin") == 28
+    assert sum(1 for p in sub if p["script"] == "latin") == 32
     assert sum(1 for p in sub if p["script"] == "hebrew") == 16
     assert sum(1 for p in sub if p["script"] == "arabic") == 16
 
