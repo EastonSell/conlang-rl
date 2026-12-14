@@ -673,3 +673,33 @@ def test_block_sigint_restores_mask():
         with _block_sigint():
             raise RuntimeError("boom")
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
+
+
+def test_partial_credit_and_bucket_floor(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+
+    defaults = train.parse_args(["--out", "x"])
+    assert defaults.partial_credit == 0.0 and defaults.bucket_floor == 0.05
+
+    for bad in ("1.0", "-0.1"):
+        with pytest.raises(SystemExit, match="--partial-credit"):
+            train.main(["--out", str(tmp_path / "bad_pc"), "--partial-credit", bad])
+
+    preds = ["a bird will swim", "a dog runs", "completely wrong", "a bird swim"]
+    idx = {"i": 0}
+
+    def fake_grade(text, answers):
+        p = preds[idx["i"] % len(preds)]
+        idx["i"] += 1
+        return Grade(correct=False, answered=True, closed=True, predicted=p)
+
+    monkeypatch.setattr(train, "grade_sample", fake_grade)
+    out = tmp_path / "pc_run"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "2", "--group-size", "4", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--partial-credit", "0.5", "--shaping-weight", "0.15",
+                "--bucket-floor", "0.02", "--ot-layers", "2"])
+    m = json.loads((out / "metrics.jsonl").read_text().strip())
+    assert m["mean_partial_credit"] is not None and m["mean_partial_credit"] > 0.0
+    assert m["correct_mixed_groups"] == 0 and m["informative_groups"] == 2

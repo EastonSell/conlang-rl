@@ -55,6 +55,7 @@ def parse_args(argv=None):
     ap.add_argument("--kl-coef", type=float, default=0.0, help="k3 KL penalty to the starting model (the writeup used 0.015; costs one more forward pass per answer)")
     ap.add_argument("--advantage", choices=("rank", "grpo"), default="rank", help="rank: the writeup's quantile ranks, best doubled; grpo: (r - mean) / std")
     ap.add_argument("--no-answer-reward", type=float, default=-0.5, help="reward for an answer with no <answer> after its reasoning (cut off or untagged); wrong answers get 0, right ones 1")
+    ap.add_argument("--partial-credit", type=float, default=0.0, help="opt-in scale C in [0, 1) for wrong-answer similarity credit added to r_shape (0: off)")
     ap.add_argument("--shaping-weight", type=float, default=None, help="opt-in weight w for split advantages A = A_correct + w * A_shape within equal-correctness answers (unset: single ranking on total reward)")
     ap.add_argument("--ppo-epochs", type=int, default=1, help="gradient epochs per rollout batch (>1 enables DAPO/GRPO clipped surrogate)")
     ap.add_argument("--mini-batches", type=int, default=1, help="optimizer mini-batches per epoch (>1 enables clipped surrogate)")
@@ -65,6 +66,7 @@ def parse_args(argv=None):
     ap.add_argument("--ot-layers", type=int, default=4, help="top decoder layers whose projection gradients are sketched")
     ap.add_argument("--ot-modules", choices=("attn", "all"), default="attn", help="attn: q/k/v/o projections, as in the writeup; all: also the MLP")
     ap.add_argument("--no-adaptive", action="store_true", help="draw buckets by fixed shares instead of leaning toward half-solved ones")
+    ap.add_argument("--bucket-floor", type=float, default=0.05, help="minimum adaptive sampling floor per bucket")
     ap.add_argument("--no-bucket-prior", action="store_true", help="start every bucket's pass rate as unknown instead of the default model's benchmark accuracy")
     ap.add_argument("--first-seed", type=int, default=10**9, help="generator seed of the first puzzle")
     ap.add_argument("--seed", type=int, default=0)
@@ -96,18 +98,23 @@ def grade_sample(text: str, answers: list[str]):
     return grade(text, answers)
 
 
-def reward_of(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0) -> float:
-    """1 right, 0 wrong, no_answer_reward with no answer; a forced answer (the budget ran out) loses forced_penalty."""
+def reward_of(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0,
+              partial_credit: float = 0.0, sim: float = 0.0) -> float:
+    """1 right, 0 wrong (or partial_credit * sim), no_answer_reward with no answer; a forced answer loses forced_penalty."""
     if not g.answered:
         return no_answer_reward
-    return (1.0 if g.correct else 0.0) - (forced_penalty if forced else 0.0)
+    base = 1.0 if g.correct else partial_credit * sim
+    return base - (forced_penalty if forced else 0.0)
 
 
-def reward_parts(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0) -> tuple[float, float]:
+def reward_parts(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0,
+                 partial_credit: float = 0.0, sim: float = 0.0) -> tuple[float, float]:
     """Split reward into (correctness, shaping) so shaping can be weighted separately via --shaping-weight."""
     if not g.answered:
         return 0.0, no_answer_reward
-    return (1.0 if g.correct else 0.0), (-forced_penalty if forced else 0.0)
+    if g.correct:
+        return 1.0, (-forced_penalty if forced else 0.0)
+    return 0.0, partial_credit * sim - (forced_penalty if forced else 0.0)
 
 
 def _check_uncheckpointed_vram(config, max_model_len: int, dtype, free_bytes: int, reserve_gib: float = 1.5) -> None:
@@ -316,6 +323,10 @@ def save_checkpoint(out: Path, step: int, policy, stream, keep_checkpoints: int)
 
 def main(argv=None) -> None:
     args = parse_args(argv)
+    if not (0.0 <= args.partial_credit < 1.0):
+        raise SystemExit(f"--partial-credit must be in [0, 1), got {args.partial_credit}")
+    if args.bucket_floor < 0.0:
+        raise SystemExit(f"--bucket-floor must be >= 0, got {args.bucket_floor}")
     out = Path(args.out)
     lock_path = _acquire_run_lock(out)
     try:
@@ -334,6 +345,7 @@ def _run_main(args, out: Path) -> None:
 
     from .advantages import advantages, split_advantages
     from .grad_ot import scores as ot_scores
+    from .grading import similarity
     from .policy import Policy, estimate_uncheckpointed_activation_gib
     from .puzzles import PuzzleStream, bucket_name
     from .rollout import FORCE_TEXT, EngineDeadError, HFEngine, VLLMEngine
@@ -406,7 +418,8 @@ def _run_main(args, out: Path) -> None:
     free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep and not args.load_in_4bit
     force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if (args.answer_tokens and not args.no_thinking) else None
     prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None
-    stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, rng_seed=args.seed, prior=prior)
+    stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, floor=args.bucket_floor,
+                          rng_seed=args.seed, prior=prior)
     step = 0
     if resume:
         policy.load_state_dict(torch.load(resume / "optimizer.pt", map_location=policy.device, weights_only=False))
@@ -478,9 +491,12 @@ def _run_main(args, out: Path) -> None:
             for gi, (p, samples) in enumerate(zip(puzzles, groups)):
                 for s in samples:
                     g = grade_sample(s.text, p["answers"])
-                    r_correct, r_shape = reward_parts(g, args.no_answer_reward, s.forced, args.forced_penalty)
-                    rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g,
-                                 "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty),
+                    sim = similarity(g.predicted, p["answers"]) if (args.partial_credit > 0 and g.answered and not g.correct) else 0.0
+                    r_correct, r_shape = reward_parts(g, args.no_answer_reward, s.forced, args.forced_penalty,
+                                                      args.partial_credit, sim)
+                    rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g, "sim": sim,
+                                 "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty,
+                                                     args.partial_credit, sim),
                                  "r_correct": r_correct, "r_shape": r_shape})
             by_bucket = defaultdict(list)
             for gi, p in enumerate(puzzles):
@@ -559,6 +575,9 @@ def _run_main(args, out: Path) -> None:
                 1 for gi in range(len(puzzles))
                 if 0 < sum(r["grade"].correct for r in rows if r["group"] == gi) < sum(1 for r in rows if r["group"] == gi)
             )
+            wrong_answered = [r for r in rows if r["grade"].answered and not r["grade"].correct]
+            mean_pc = (round(statistics.fmean(args.partial_credit * r["sim"] for r in wrong_answered), 4)
+                       if (args.partial_credit > 0 and wrong_answered) else None)
             m = {
                 "step": step,
                 "pass_rate": round(sum(r["grade"].correct for r in rows) / n, 4),
@@ -567,6 +586,7 @@ def _run_main(args, out: Path) -> None:
                 "looped": round(sum(r["sample"].finish_reason == "repetition" for r in rows) / n, 4),
                 "forced": round(len(forced) / n, 4),
                 "forced_correct": round(sum(r["grade"].correct for r in forced) / len(forced), 4) if forced else None,
+                "mean_partial_credit": mean_pc,
                 "mean_tokens": round(statistics.fmean(lengths)),
                 "informative_groups": informative,
                 "correct_mixed_groups": correct_mixed,
@@ -585,6 +605,7 @@ def _run_main(args, out: Path) -> None:
             line = (f"step {step} | pass {m['pass_rate']:.3f} | answered {m['answered']:.2f} | cut off {m['cut_off']:.2f} | "
                     + (f"looped {m['looped']:.2f} | " if m["looped"] else "")
                     + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
+                    + (f"pc {mean_pc:.3f} | " if mean_pc is not None else "")
                     + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)} (correct-mixed {correct_mixed})")
             if upd.get("stepped"):
                 line += f" | pg {upd['pg_loss']:+.4f} | nll {upd['mean_nll']:.2f} | gnorm {upd['grad_norm']:.3f}"

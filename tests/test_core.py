@@ -199,6 +199,33 @@ def test_split_advantages_shapes_within_equal_correctness(kind):
     assert adv[0] > adv[1] > adv[2] == adv[3] > adv[4] == adv[5] > adv[6] == adv[7]
 
 
+def test_similarity_and_partial_credit_rewards():
+    from conlang_rl.grading import Grade, similarity
+    from conlang_rl.train import reward_of, reward_parts
+
+    assert similarity(None, ["a bird swam"]) == 0.0
+    assert similarity("   ", ["a bird swam"]) == 0.0
+    assert similarity("A BIRD SWAM.", ["a bird swam"]) == pytest.approx(1.0)
+    assert similarity("nope", ["cat", "dog"]) < similarity("cats", ["cat", "dog"])
+    # Word-order swap keeps word F1=1.0 but drops char similarity strictly below 1.0
+    swap = similarity("the dog sees the cat", ["the cat sees the dog"])
+    assert 0.5 < swap < 1.0
+    # Inflection near-miss and 2-letter abjad words still get positive partial credit
+    assert 0.2 < similarity("kalba nora", ["kalbu noru"]) < 0.8
+    assert 0.1 < similarity("כד", ["כב"]) < 0.9
+
+    right = Grade(True, True, True, "a bird swam")
+    wrong = Grade(False, True, True, "a bird will swim")
+    none = Grade(False, False, False, None)
+    sim = similarity(wrong.predicted, ["a bird swam"])
+    assert reward_parts(right, -0.5, partial_credit=0.5, sim=sim) == (1.0, 0.0)
+    assert reward_parts(none, -0.5, partial_credit=0.5, sim=sim) == (0.0, -0.5)
+    rc, rs = reward_parts(wrong, -0.5, forced=True, forced_penalty=0.3, partial_credit=0.5, sim=sim)
+    assert rc == 0.0 and rs == pytest.approx(0.5 * sim - 0.3)
+    assert reward_of(wrong, -0.5, forced=True, forced_penalty=0.3, partial_credit=0.5, sim=sim) == pytest.approx(rc + rs)
+    assert reward_of(wrong, -0.5, partial_credit=0.0, sim=sim) == 0.0
+
+
 def test_prior_leans_toward_solvable_buckets():
     from conlang_rl.train import DEFAULT_MODEL_PASS_RATE
 
