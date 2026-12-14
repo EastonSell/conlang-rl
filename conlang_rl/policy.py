@@ -37,6 +37,8 @@ class Policy:
         self.device, self.dtype, self.logit_chunk = torch.device(device), dtype, logit_chunk
         self.temperature = temperature  # log-probabilities of the distribution answers are sampled from
         if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
             # Never the math attention kernel: it stores the whole attention matrix and runs out of memory on long
             # answers. Flash and memory-efficient kernels lack grouped-query support on some GPUs, so transformers
             # expands the key/value heads itself instead of asking SDPA for GQA (as in the fine-tuning notebooks).
