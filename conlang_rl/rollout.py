@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import signal
 import sys
 import threading
 from dataclasses import dataclass
@@ -144,33 +143,36 @@ class EngineDeadError(RuntimeError):
 
 
 @contextlib.contextmanager
-def _block_sigint():
-    """Block SIGINT while spawning vLLM's EngineCore so it inherits the mask and survives terminal Ctrl+C."""
-    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIG_BLOCK"):
-        prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-        try:
-            yield
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, prev)
-    else:
-        yield
-
-
-@contextlib.contextmanager
 def _watch_dead_engine(client, poll: float = 0.25):
-    """Unblock SyncMPClient.get_output() if EngineCore exits without posting to outputs_queue."""
-    q = getattr(client, "outputs_queue", None) if client is not None else None
-    if q is None:
+    """Unblock SyncMPClient.get_output() / call_utility() if EngineCore exits unexpectedly."""
+    if client is None:
         yield
         return
     if _client_is_dead(client):
         raise EngineDeadError("vLLM engine core is already dead")
+    q = getattr(client, "outputs_queue", None)
+    utils = getattr(client, "utility_results", None)
+    if q is None and utils is None:
+        yield
+        return
     done = threading.Event()
 
     def _watch():
         while not done.wait(poll):
             if _client_is_dead(client):
-                q.put_nowait(EngineDeadError("vLLM engine core exited unexpectedly"))
+                err = EngineDeadError("vLLM engine core exited unexpectedly")
+                if q is not None:
+                    try:
+                        q.put_nowait(err)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if isinstance(utils, dict):
+                    for fut in list(utils.values()):
+                        try:
+                            if not fut.done():
+                                fut.set_exception(err)
+                        except Exception:  # noqa: BLE001
+                            pass
                 return
 
     t = threading.Thread(target=_watch, daemon=True, name="vllm-dead-watcher")
@@ -207,12 +209,11 @@ class VLLMEngine(Engine):
                 print("This vLLM cannot stop looping answers; --stop-loops has no effect")
 
         extra_llm = {"quantization": quantization} if quantization else {}
-        with _block_sigint():
-            self.llm = LLM(
-                model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
-                enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
-                enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype, **extra_llm,
-            )
+        self.llm = LLM(
+            model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
+            enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
+            enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype, **extra_llm,
+        )
         self.sleep_enabled, self.asleep, self.lora = sleep, False, None
 
     def _engine_client(self):
@@ -223,15 +224,27 @@ class VLLMEngine(Engine):
 
         self.lora = LoRARequest(f"policy-{version}", version, str(path))
 
+    def _call_utility_guarded(self, fn):
+        client = self._engine_client()
+        try:
+            with _watch_dead_engine(client):
+                return fn()
+        except EngineDeadError:
+            raise
+        except Exception as exc:
+            if _client_is_dead(client) or "shutting down" in str(exc).lower() or type(exc).__name__ == "EngineDeadError":
+                raise EngineDeadError(str(exc)) from exc
+            raise
+
     def sleep(self) -> None:
         """Free vLLM's GPU memory (weights to CPU, KV cache dropped) while the trainer runs."""
         if self.sleep_enabled and not self.asleep:
-            self.llm.sleep(level=1)
+            self._call_utility_guarded(lambda: self.llm.sleep(level=1))
             self.asleep = True
 
     def wake(self) -> None:
         if self.asleep:
-            self.llm.wake_up()
+            self._call_utility_guarded(self.llm.wake_up)
             self.asleep = False
 
     def close(self) -> None:
@@ -256,6 +269,10 @@ class VLLMEngine(Engine):
         params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens, **extra)
         with _watch_dead_engine(self._engine_client()):
             outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, lora_request=self.lora, use_tqdm=False)
+        if _client_is_dead(self._engine_client()):
+            raise EngineDeadError("vLLM engine core exited during sampling")
+        if any(_finish(c) == "abort" for o in outs for c in o.outputs):
+            raise EngineDeadError("vLLM aborted in-flight requests (engine shutting down)")
         return [[(list(c.token_ids), c.text, _finish(c)) for c in o.outputs] for o in outs]
 
     def generate_eval(self, prompt_ids: list[list[int]], *, temperature: float, top_p: float, top_k: int,
@@ -267,6 +284,10 @@ class VLLMEngine(Engine):
         with _watch_dead_engine(self._engine_client()):
             outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompt_ids], params,
                                      lora_request=self.lora if use_lora else None, use_tqdm=True)
+        if _client_is_dead(self._engine_client()):
+            raise EngineDeadError("vLLM engine core exited during evaluation sampling")
+        if any(_finish(c) == "abort" for o in outs for c in o.outputs):
+            raise EngineDeadError("vLLM aborted in-flight evaluation requests (engine shutting down)")
         return [[Sample(list(ids), list(c.token_ids), c.text, _finish(c)) for c in o.outputs]
                 for o, ids in zip(outs, prompt_ids)]
 

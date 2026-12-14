@@ -434,14 +434,27 @@ def _run_main(args, out: Path) -> None:
     eval_puzzles = load_eval_puzzles(args.eval_limit) if args.eval_every > 0 else None
 
     stop_requested = False
+    saving_checkpoint = False
     prev_handlers: dict[int, object] = {}
+
+    def _save_ckpt(s: int) -> Path:
+        nonlocal saving_checkpoint
+        saving_checkpoint = True
+        try:
+            return save_checkpoint(out, s, policy, stream, args.keep_checkpoints)
+        finally:
+            saving_checkpoint = False
 
     def _on_signal(signum, _frame):
         nonlocal stop_requested
-        if stop_requested:
+        if stop_requested and not saving_checkpoint:
             raise KeyboardInterrupt
         stop_requested = True
-        print("\nStop requested: finishing current step, saving checkpoint, and exiting cleanly (press Ctrl+C again to stop immediately and save the last completed step).", flush=True)
+        print(
+            "\nStop requested: saving checkpoint and exiting cleanly (finishing the current step if the sampler stays "
+            "alive, otherwise saving the last completed step; press Ctrl+C again to stop immediately).",
+            flush=True,
+        )
 
     for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
         sig = getattr(signal, sig_name, None)
@@ -471,76 +484,76 @@ def _run_main(args, out: Path) -> None:
             try:
                 groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
                                          top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
+                engine.sleep()
+                if free_gpu:
+                    policy.onload()
+                t_gen = time.time() - t0
+
+                rows = []
+                for gi, (p, samples) in enumerate(zip(puzzles, groups)):
+                    for s in samples:
+                        g = grade_sample(s.text, p["answers"])
+                        sim = similarity(g.predicted, p["answers"]) if (args.partial_credit > 0 and g.answered and not g.correct) else 0.0
+                        r_correct, r_shape = reward_parts(g, args.no_answer_reward, s.forced, args.forced_penalty,
+                                                          args.partial_credit, sim)
+                        rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g, "sim": sim,
+                                     "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty,
+                                                         args.partial_credit, sim),
+                                     "r_correct": r_correct, "r_shape": r_shape})
+                by_bucket = defaultdict(list)
+                for gi, p in enumerate(puzzles):
+                    by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
+                for b, rates in by_bucket.items():
+                    stream.update(b, statistics.fmean(rates))
+
+                t1 = time.time()
+                ot_stats = {}
+                if args.method == "grad-ot":
+                    creative = [r["grade"].correct for r in rows]
+                    if any(creative) and not all(creative):
+                        sk = torch.stack([policy.sketch(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device),
+                                                        len(r["sample"].prompt_ids), dim=args.ot_dim, seed=args.seed, mask=r["sample"].train_mask())
+                                          for r in rows])
+                        s, ot_stats = ot_scores(sk, creative, [len(r["sample"].completion_ids) for r in rows])
+                        bonus = [args.ot_lambda * min(1.0, max(-0.5, si)) if c else 0.0 for si, c in zip(s, creative)]
+                        for r, b, si in zip(rows, bonus, s):
+                            r["reward"] += b
+                            r["r_correct"] += b
+                            r["ot_score"] = si
+                        ot_stats["ot_bonus_mean"] = round(statistics.fmean(b for b, c in zip(bonus, creative) if c), 4)
+                t_sketch = time.time() - t1
+
+                for gi in range(len(puzzles)):
+                    members = [r for r in rows if r["group"] == gi]
+                    if args.shaping_weight is None:
+                        advs = advantages([r["reward"] for r in members], args.advantage)
+                    else:
+                        advs = split_advantages(
+                            [r["r_correct"] for r in members],
+                            [r["r_shape"] for r in members],
+                            [r["grade"].correct for r in members],
+                            args.advantage,
+                            args.shaping_weight,
+                            args.shaping_advantage,
+                        )
+                    for r, a in zip(members, advs):
+                        r["adv"] = a
+                items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
+                          r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
             except BaseException as exc:
                 is_user_stop = stop_requested or isinstance(exc, KeyboardInterrupt)
                 is_engine_dead = isinstance(exc, EngineDeadError) or type(exc).__name__ == "EngineDeadError"
                 if is_user_stop or is_engine_dead:
                     if step > last_saved_step and step > 0:
                         stream.load_state_dict(prev_stream_state)
-                        ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                        ck = _save_ckpt(step)
                         last_saved_step = step
                         print(f"\nsaved last completed checkpoint {ck}", flush=True)
                     if is_user_stop:
-                        print(f"Sampling interrupted ({exc}); exiting cleanly.", flush=True)
+                        print(f"Discarded in-flight step {step + 1} ({exc}); exiting cleanly.", flush=True)
                         break
-                    raise SystemExit(f"vLLM engine died during sampling: {exc}") from exc
+                    raise SystemExit(f"vLLM engine died: {exc}") from exc
                 raise
-            engine.sleep()
-            if free_gpu:
-                policy.onload()
-            t_gen = time.time() - t0
-
-            rows = []
-            for gi, (p, samples) in enumerate(zip(puzzles, groups)):
-                for s in samples:
-                    g = grade_sample(s.text, p["answers"])
-                    sim = similarity(g.predicted, p["answers"]) if (args.partial_credit > 0 and g.answered and not g.correct) else 0.0
-                    r_correct, r_shape = reward_parts(g, args.no_answer_reward, s.forced, args.forced_penalty,
-                                                      args.partial_credit, sim)
-                    rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g, "sim": sim,
-                                 "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty,
-                                                     args.partial_credit, sim),
-                                 "r_correct": r_correct, "r_shape": r_shape})
-            by_bucket = defaultdict(list)
-            for gi, p in enumerate(puzzles):
-                by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
-            for b, rates in by_bucket.items():
-                stream.update(b, statistics.fmean(rates))
-
-            t1 = time.time()
-            ot_stats = {}
-            if args.method == "grad-ot":
-                creative = [r["grade"].correct for r in rows]
-                if any(creative) and not all(creative):
-                    sk = torch.stack([policy.sketch(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device),
-                                                    len(r["sample"].prompt_ids), dim=args.ot_dim, seed=args.seed, mask=r["sample"].train_mask())
-                                      for r in rows])
-                    s, ot_stats = ot_scores(sk, creative, [len(r["sample"].completion_ids) for r in rows])
-                    bonus = [args.ot_lambda * min(1.0, max(-0.5, si)) if c else 0.0 for si, c in zip(s, creative)]
-                    for r, b, si in zip(rows, bonus, s):
-                        r["reward"] += b
-                        r["r_correct"] += b
-                        r["ot_score"] = si
-                    ot_stats["ot_bonus_mean"] = round(statistics.fmean(b for b, c in zip(bonus, creative) if c), 4)
-            t_sketch = time.time() - t1
-
-            for gi in range(len(puzzles)):
-                members = [r for r in rows if r["group"] == gi]
-                if args.shaping_weight is None:
-                    advs = advantages([r["reward"] for r in members], args.advantage)
-                else:
-                    advs = split_advantages(
-                        [r["r_correct"] for r in members],
-                        [r["r_shape"] for r in members],
-                        [r["grade"].correct for r in members],
-                        args.advantage,
-                        args.shaping_weight,
-                        args.shaping_advantage,
-                    )
-                for r, a in zip(members, advs):
-                    r["adv"] = a
-            items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
-                      r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
             t2 = time.time()
             upd = policy.update(
                 items,
@@ -629,7 +642,7 @@ def _run_main(args, out: Path) -> None:
 
             saved_this_step = False
             if step % args.save_every == 0 or (args.steps and step == args.steps) or stop_requested:
-                ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                ck = _save_ckpt(step)
                 last_saved_step = step
                 print(f"saved checkpoint {ck}", flush=True)
                 saved_this_step = True
@@ -639,7 +652,7 @@ def _run_main(args, out: Path) -> None:
 
             if stop_requested:
                 if not saved_this_step:
-                    ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                    ck = _save_ckpt(step)
                     last_saved_step = step
                     print(f"saved checkpoint {ck}", flush=True)
                 break
