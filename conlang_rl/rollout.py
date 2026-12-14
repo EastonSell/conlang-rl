@@ -6,7 +6,9 @@ that closes the reasoning and samples a brief reply after it, so the answer can 
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 FORCE_TEXT = "\n\nI am out of time, so I will give my best answer now.\n</think>\n\n"
 
@@ -16,7 +18,7 @@ class Sample:
     prompt_ids: list[int]
     completion_ids: list[int]
     text: str
-    finish_reason: str  # "stop", or "length" when cut off at max_tokens
+    finish_reason: str  # "stop"; "length" when cut off at max_tokens; "repetition" when stopped for looping
     forced_at: int | None = None  # where the inserted FORCE_TEXT tokens start in completion_ids
     n_forced: int = 0  # how many inserted tokens; they are not the model's and are left out of training
 
@@ -35,6 +37,28 @@ class Sample:
         return m
 
 
+LOOP_FINISH = "repetition"  # vLLM's finish reason when it stops an answer repeating itself
+
+
+def cuda_tools_for_jit() -> dict:
+    """Environment for kernels compiled on first use (FlashInfer's fp8 KV-cache attention): CUDA_HOME at the nvcc that
+    the pip CUDA packages put next to the installed packages, and the venv's bin folder (ninja) on PATH. Set both or
+    neither: with CUDA_HOME but no ninja, vLLM tries to build kernels and fails even without fp8."""
+    env = {}
+    if not os.environ.get("CUDA_HOME"):
+        for base in map(Path, sys.path):
+            for sub in ("nvidia/cu13", "nvidia/cuda_nvcc"):
+                if (base / sub / "bin" / "nvcc").exists():
+                    env["CUDA_HOME"] = str(base / sub)
+                    break
+            if env:
+                break
+    bindir = str(Path(sys.executable).parent)
+    if (Path(bindir) / "ninja").exists() and bindir not in os.environ.get("PATH", "").split(os.pathsep):
+        env["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+    return env
+
+
 class Engine:
     def _sample(self, prompts: list[list[int]], n: int, temperature: float, top_p: float, max_tokens: int,
                 top_k: int = 0) -> list[list[tuple[list[int], str, str]]]:
@@ -46,7 +70,7 @@ class Engine:
         groups = [[Sample(list(ids), list(c), t, f) for c, t, f in outs]
                   for ids, outs in zip(prompt_ids, self._sample(prompt_ids, n, temperature, top_p, max_tokens, top_k))]
         if force_ids and answer_tokens:
-            cut = [s for g in groups for s in g if s.finish_reason == "length" and "</think>" not in s.text]
+            cut = [s for g in groups for s in g if s.finish_reason in ("length", LOOP_FINISH) and "</think>" not in s.text]
             if cut:
                 conts = self._sample([s.prompt_ids + s.completion_ids + list(force_ids) for s in cut], 1, temperature, top_p,
                                      answer_tokens, top_k)
@@ -68,11 +92,24 @@ class VLLMEngine(Engine):
     frees_trainer_memory = True  # the trainer moves its frozen weights off the GPU while vLLM samples
 
     def __init__(self, model: str, *, max_model_len: int, gpu_memory_utilization: float, lora_rank: int, seed: int,
-                 sleep: bool, enforce_eager: bool = False, kv_cache_dtype: str = "auto"):
+                 sleep: bool, enforce_eager: bool = False, kv_cache_dtype: str = "auto", stop_loops: bool = True):
         dtype = vllm_dtype()
         if dtype == "half":
             os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")  # as on the Kaggle T4s
+        if kv_cache_dtype.startswith("fp8"):
+            os.environ.update(cuda_tools_for_jit())
         from vllm import LLM
+
+        self.loop_check = None
+        if stop_loops:
+            try:
+                from vllm.sampling_params import RepetitionDetectionParams
+
+                # A 1- to 64-token pattern repeated 6 times in a row ends the answer. Replayed over the fine-tuned
+                # model's 396 benchmark answers this stopped 53, none of them right, and saved 16% of all tokens.
+                self.loop_check = RepetitionDetectionParams(max_pattern_size=64, min_count=6)
+            except ImportError:
+                print("This vLLM cannot stop looping answers; --stop-loops has no effect")
 
         self.llm = LLM(
             model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
@@ -101,9 +138,16 @@ class VLLMEngine(Engine):
         from vllm import SamplingParams
 
         self.wake()
-        params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens)
+        extra = {"repetition_detection": self.loop_check} if self.loop_check else {}
+        params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens, **extra)
         outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, lora_request=self.lora, use_tqdm=False)
-        return [[(list(c.token_ids), c.text, c.finish_reason or "stop") for c in o.outputs] for o in outs]
+        return [[(list(c.token_ids), c.text, _finish(c)) for c in o.outputs] for o in outs]
+
+
+def _finish(c) -> str:
+    if c.finish_reason == LOOP_FINISH or getattr(c, "stop_reason", None) == "repetition_detected":
+        return LOOP_FINISH
+    return c.finish_reason or "stop"
 
 
 class HFEngine(Engine):

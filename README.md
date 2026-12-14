@@ -9,7 +9,7 @@ traces; 10.4% on the benchmark) and trains a new LoRA adapter on top.
 Two methods, identical except for the reward:
 
 - `grpo`: a correct answer earns 1, a wrong one 0, and no answer (no `<answer>` tag) -0.5. An answer still reasoning
-  when its 4,096-token budget runs out is told it is out of time and writes a short reply, which is graded like any
+  when its 3,072-token budget runs out is told it is out of time and writes a short reply, which is graded like any
   other but earns 0.3 less (0.7 right, -0.3 wrong), so finishing within the budget pays.
 - `grad-ot`: the same, plus the Grad-OT bonus from
   [Training Algorithmic Creativity with Policy-Gradient Optimal Transport](https://gradient-compass-lab.lovable.app/)
@@ -121,7 +121,8 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 |---|---|---|
 | `--steps` | 0 (until stopped) | |
 | `--puzzles-per-step`, `--group-size` | 16, 8 | 128 answers per step |
-| `--max-new-tokens` | 4096 | the reasoning budget; the benchmark allows 7,168 |
+| `--max-new-tokens` | 3072 | the reasoning budget; the benchmark allows 7,168. 3,072 made steps 23% faster than 4,096 with as many informative groups |
+| `--no-stop-loops` | off | by default an answer that repeats a 1- to 64-token pattern 6 times in a row is stopped and forced to answer, like one that runs out of budget |
 | `--answer-tokens` | 384 | room for the forced reply when the budget runs out; 0 turns forcing off (such answers then count as no answer) |
 | `--forced-penalty` | 0.3 | subtracted from a forced answer's reward |
 | `--lr` | 1e-5 | LoRA rank 32, alpha 64 |
@@ -129,7 +130,7 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 | `--advantage` | `rank` | `rank`: the Grad-OT writeup's quantile ranks; `grpo`: (reward - mean) / std |
 | `--kl-coef` | 0 | the writeup used 0.015; costs one more forward pass per answer |
 | `--vllm-memory` | all free memory less 1.5 GB | share of the 5070 Ti that vLLM takes while sampling; memory the display uses is left alone |
-| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size, so about twice as many are sampled at once |
+| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size. Its kernel is compiled on first use with the CUDA compiler that came with the pinned packages |
 | `--model` | `EastonS/qwen3-1.7b-conlang` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B` |
 
 If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.7) or `--max-new-tokens`, or add `--enforce-eager`.
@@ -154,26 +155,25 @@ The writeup reports few tasks and seeds, so treat Grad-OT as an experiment: comp
 
 ## Speed
 
-Measured on a Kaggle T4 (16 GB, fp16) with Grad-OT, 4 puzzles x 8 answers per step and `--max-new-tokens 3072`:
+One step at the defaults (16 puzzles x 8 answers, `grpo`) on the 5070 Ti, under WSL2 with about 1.3 GB of its
+memory held by Windows. Step 1 of each run:
 
-| part of a step | time |
-|---|---|
-| sampling 32 answers (about 95,000 tokens, 110 to 130 tokens/s) | 12 to 16 min |
-| Grad-OT gradient sketches | about 1 min |
-| policy update | 0.5 to 0.9 min |
+| version | vLLM memory | answers in progress fit (tokens) | sampling | tokens/s | informative groups | whole step |
+|---|---|---|---|---|---|---|
+| first version, temperature 1.0 | 55% | 36,352 | 6.3 min | 1,283 | 5 of 16 | 7.3 min |
+| first version, temperature 0.6 | 55% | 36,352 | 4.6 min | 1,387 | 14 of 16 | 6.4 min |
+| now, 4,096-token budget | 83% | 77,396 | 3.6 min | 1,777 | 14 of 16 | 5.3 min |
+| now, 3,072-token budget (default) | 83% | 77,813 | 2.6 min | 2,118 | 15 of 16 | 4.1 min |
 
-Peak memory was 12.2 GB on the training GPU (the trainer itself peaked at 5.1 GB) and 13.0 GB on the scoring GPU.
-Scoring 16 puzzles at 3,072 tokens took 4 to 7 minutes.
+The trainer itself peaks at about 5 GB. Each new token reads the stored context of every answer in progress, so
+speed depends mostly on how long the answers are; that is why the shorter budget and stopping looping answers help
+most. Steps with `--method grad-ot` take longer: one extra backward pass per answer for the gradient sketches.
 
-A default step samples 128 answers of up to 4,096 tokens, roughly four times the tokens of the step above, so it
-would take about an hour on a T4. The 5070 Ti has about three times the T4's memory bandwidth and native bf16, so
-expect it to be several times faster than that, but it has not been measured; `metrics.jsonl` records the seconds
-of every step. If steps are too slow, lower `--puzzles-per-step`. Scoring 240 puzzles at 7,168 tokens on the
-2070 Super will likely take 2 to 3 hours per checkpoint, which is why the scorer skips ahead to the newest one.
+On a Kaggle T4 the same changes made no difference: vLLM has no fast attention kernel for that GPU, so it is limited
+by computation, not memory.
 
-In this test, 78 to 97% of training answers were still thinking at 3,072 tokens, and few groups of 8 had both right
-and wrong answers. An answer that is cut off gets the no-answer reward (-0.5), so the first thing training teaches is
-to finish sooner.
+Scoring 240 puzzles at 7,168 tokens on the 2070 Super will likely take 2 to 3 hours per checkpoint, which is why the
+scorer skips ahead to the newest one.
 
 ## Tests
 

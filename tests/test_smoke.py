@@ -127,3 +127,36 @@ def test_logprobs_follow_the_sampling_temperature(tiny_model):
         logits = pol.model(input_ids=ids[None]).logits[0, n - 1:-1].float()
     want = (logits / 0.6).log_softmax(-1).gather(-1, ids[n:, None]).squeeze(-1)
     assert torch.allclose(got, want, atol=1e-4)
+
+
+def test_looping_answer_is_forced_too():
+    from conlang_rl.rollout import Engine
+
+    class Fake(Engine):
+        def _sample(self, prompts, n, temperature, top_p, max_tokens, top_k=0):
+            if n == 2:
+                return [[([1], "<think>a a a", "repetition"), ([2], "<think>done</think><answer>x</answer>", "stop")]]
+            return [[([9], "<answer>y</answer>", "stop")]]
+
+    [[looped, done]] = Fake().generate([[7]], 2, 1.0, 1.0, 3, force_ids=[100], answer_tokens=4)
+    assert looped.forced and looped.finish_reason == "repetition" and not done.forced
+
+
+def test_cuda_tools_for_jit(tmp_path, monkeypatch):
+    import sys
+
+    from conlang_rl import rollout
+
+    site = tmp_path / "site"
+    (site / "nvidia" / "cu13" / "bin").mkdir(parents=True)
+    (site / "nvidia" / "cu13" / "bin" / "nvcc").write_text("")
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "ninja").write_text("")
+    monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "nothing"), str(site)])
+    monkeypatch.setattr(sys, "executable", str(venv_bin / "python"))
+    env = rollout.cuda_tools_for_jit()
+    assert env["CUDA_HOME"] == str(site / "nvidia" / "cu13")
+    assert env["PATH"].split(":")[0] == str(venv_bin)

@@ -25,7 +25,8 @@ def parse_args(argv=None):
     ap.add_argument("--steps", type=int, default=0, help="stop after this many steps (0: run until stopped)")
     ap.add_argument("--puzzles-per-step", type=int, default=16)
     ap.add_argument("--group-size", type=int, default=8, help="answers sampled per puzzle")
-    ap.add_argument("--max-new-tokens", type=int, default=4096, help="reasoning budget: an answer still reasoning here is told to answer now (see --answer-tokens)")
+    ap.add_argument("--max-new-tokens", type=int, default=3072, help="reasoning budget: an answer still reasoning here is told to answer now (see --answer-tokens)")
+    ap.add_argument("--no-stop-loops", action="store_true", help="let answers that repeat themselves run to the budget instead of stopping them and forcing an answer")
     ap.add_argument("--answer-tokens", type=int, default=384, help="tokens for the forced reply after the budget runs out (0: no forcing; cut-off answers count as no answer)")
     ap.add_argument("--forced-penalty", type=float, default=0.3, help="subtracted from the reward of a forced answer, so answering within the budget is preferred")
     ap.add_argument("--max-model-len", type=int, default=None, help="default: room for the longest prompt (under 1,100 tokens), --max-new-tokens and --answer-tokens")
@@ -130,7 +131,8 @@ def main(argv=None) -> None:
         mem = args.vllm_memory or (vllm_memory_share() if sleep else 0.40)
         print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
         engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
-                            seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=args.kv_cache_dtype)
+                            seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=args.kv_cache_dtype,
+                            stop_loops=not args.no_stop_loops)
         engine.sleep()  # the trainer loads next, into the memory vLLM gives back
     policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
                     warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
@@ -228,6 +230,7 @@ def main(argv=None) -> None:
             "pass_rate": round(sum(r["grade"].correct for r in rows) / n, 4),
             "answered": round(sum(r["grade"].answered for r in rows) / n, 4),
             "cut_off": round(sum(r["sample"].finish_reason == "length" for r in rows) / n, 4),
+            "looped": round(sum(r["sample"].finish_reason == "repetition" for r in rows) / n, 4),
             "forced": round(len(forced) / n, 4),
             "forced_correct": round(sum(r["grade"].correct for r in forced) / len(forced), 4) if forced else None,
             "mean_tokens": round(statistics.fmean(lengths)),
@@ -245,6 +248,7 @@ def main(argv=None) -> None:
         metrics_f.write(json.dumps(m) + "\n")
         metrics_f.flush()
         line = (f"step {step} | pass {m['pass_rate']:.3f} | answered {m['answered']:.2f} | cut off {m['cut_off']:.2f} | "
+                + (f"looped {m['looped']:.2f} | " if m["looped"] else "")
                 + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
                 + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
         if upd.get("stepped"):
