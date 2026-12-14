@@ -133,7 +133,7 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 | `--advantage` | `rank` | `rank`: the Grad-OT writeup's quantile ranks; `grpo`: (reward - mean) / std |
 | `--kl-coef` | 0 | the writeup used 0.015; costs one more forward pass per answer |
 | `--vllm-memory` | all free memory less 1.5 GB | share of the 5070 Ti that vLLM takes while sampling; memory the display uses is left alone |
-| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size: 1.9 times the tokens per second on the 5070 Ti. Its kernel is compiled on first use (a few minutes, once) with the CUDA compiler that came with the pinned packages. Whether it changes accuracy is not measured yet |
+| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size: 1.9 times the tokens per second on the 5070 Ti. Its kernel is compiled on first use with the CUDA compiler that came with the pinned packages. Whether it changes accuracy is not measured yet |
 | `--model` | `EastonS/qwen3-1.7b-conlang` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B` |
 
 If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.7) or `--max-new-tokens`, or add `--enforce-eager`.
