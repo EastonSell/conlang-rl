@@ -576,3 +576,90 @@ def test_non_finite_loss_stops_run_preserving_last_checkpoint(tiny_model, tmp_pa
     assert (out / "checkpoints" / "step_1" / "state.json").exists()
     assert not (out / "checkpoints" / "step_2").exists()
     assert not (out / ".train.lock").exists()
+
+
+def test_dead_engine_watcher_unblocks_blocked_generate():
+    import queue
+    import threading
+    import time
+    from types import SimpleNamespace
+    from conlang_rl.rollout import _watch_dead_engine
+
+    client = SimpleNamespace(outputs_queue=queue.Queue(), resources=SimpleNamespace(engine_dead=False))
+
+    def kill_engine():
+        client.resources.engine_dead = True
+
+    timer = threading.Timer(0.1, kill_engine)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="engine core exited unexpectedly"):
+            with _watch_dead_engine(client, poll=0.05):
+                item = client.outputs_queue.get(timeout=5.0)
+                if isinstance(item, Exception):
+                    raise item
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        timer.cancel()
+
+
+def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_path, monkeypatch):
+    import signal
+    from conlang_rl import train
+    from conlang_rl.rollout import HFEngine
+
+    orig_generate = HFEngine.generate
+
+    # (a) Dead engine after user stop_requested -> saves step 1 and exits cleanly (returns normally)
+    calls_a = {"n": 0}
+
+    def stop_then_dead(self, *a, **kw):
+        calls_a["n"] += 1
+        if calls_a["n"] == 2:
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            raise RuntimeError("vLLM engine core exited unexpectedly")
+        return orig_generate(self, *a, **kw)
+
+    monkeypatch.setattr(HFEngine, "generate", stop_then_dead)
+    out_a = tmp_path / "dead_stop"
+    train.main(["--model", str(tiny_model), "--out", str(out_a), "--engine", "hf", "--device", "cpu",
+                "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+    assert json.loads((out_a / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
+    assert not (out_a / ".train.lock").exists()
+
+    # (b) Unexpected dead engine without stop_requested -> saves step 1 and exits non-zero (SystemExit)
+    calls_b = {"n": 0}
+
+    def unexpected_dead(self, *a, **kw):
+        calls_b["n"] += 1
+        if calls_b["n"] == 2:
+            raise RuntimeError("vLLM engine core exited unexpectedly")
+        return orig_generate(self, *a, **kw)
+
+    monkeypatch.setattr(HFEngine, "generate", unexpected_dead)
+    out_b = tmp_path / "dead_crash"
+    with pytest.raises(SystemExit, match="vLLM engine died during sampling"):
+        train.main(["--model", str(tiny_model), "--out", str(out_b), "--engine", "hf", "--device", "cpu",
+                    "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                    "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+    assert json.loads((out_b / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
+    assert not (out_b / ".train.lock").exists()
+
+
+def test_block_sigint_restores_mask():
+    import signal
+    from conlang_rl.rollout import _block_sigint
+
+    if not hasattr(signal, "pthread_sigmask"):
+        pytest.skip("pthread_sigmask unavailable")
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    with _block_sigint():
+        during = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        assert signal.SIGINT in during
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before
+    with pytest.raises(RuntimeError):
+        with _block_sigint():
+            raise RuntimeError("boom")
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == before

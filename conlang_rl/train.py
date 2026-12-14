@@ -425,7 +425,7 @@ def _run_main(args, out: Path) -> None:
         if stop_requested:
             raise KeyboardInterrupt
         stop_requested = True
-        print("\nStop requested: finishing current step, saving checkpoint, and exiting cleanly (press Ctrl+C again to abort immediately).", flush=True)
+        print("\nStop requested: finishing current step, saving checkpoint, and exiting cleanly (press Ctrl+C again to stop immediately and save the last completed step).", flush=True)
 
     for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
         sig = getattr(signal, sig_name, None)
@@ -456,14 +456,18 @@ def _run_main(args, out: Path) -> None:
                 groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
                                          top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
             except BaseException as exc:
-                if stop_requested or isinstance(exc, KeyboardInterrupt):
-                    print(f"\nSampling interrupted ({exc}); stopping cleanly.", flush=True)
+                is_user_stop = stop_requested or isinstance(exc, KeyboardInterrupt)
+                is_engine_dead = type(exc).__name__ == "EngineDeadError" or "engine core" in str(exc).lower()
+                if is_user_stop or is_engine_dead:
                     if step > last_saved_step and step > 0:
                         stream.load_state_dict(prev_stream_state)
                         ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
                         last_saved_step = step
-                        print(f"saved last completed checkpoint {ck}", flush=True)
-                    break
+                        print(f"\nsaved last completed checkpoint {ck}", flush=True)
+                    if is_user_stop:
+                        print(f"Sampling interrupted ({exc}); exiting cleanly.", flush=True)
+                        break
+                    raise SystemExit(f"vLLM engine died during sampling: {exc}") from exc
                 raise
             engine.sleep()
             if free_gpu:

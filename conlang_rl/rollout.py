@@ -5,8 +5,11 @@ that closes the reasoning and samples a brief reply after it, so the answer can 
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -131,6 +134,50 @@ def vllm_dtype() -> str:
     return "bfloat16" if torch.cuda.get_device_capability(0) >= (8, 0) else "half"
 
 
+def _client_is_dead(client) -> bool:
+    res = getattr(client, "resources", None)
+    return bool(getattr(res, "engine_dead", False) or getattr(client, "engine_dead", False))
+
+
+@contextlib.contextmanager
+def _block_sigint():
+    """Block SIGINT while spawning vLLM's EngineCore so it inherits the mask and survives terminal Ctrl+C."""
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIG_BLOCK"):
+        prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev)
+    else:
+        yield
+
+
+@contextlib.contextmanager
+def _watch_dead_engine(client, poll: float = 0.25):
+    """Unblock SyncMPClient.get_output() if EngineCore exits without posting to outputs_queue."""
+    q = getattr(client, "outputs_queue", None) if client is not None else None
+    if q is None:
+        yield
+        return
+    if _client_is_dead(client):
+        raise RuntimeError("vLLM engine core is already dead")
+    done = threading.Event()
+
+    def _watch():
+        while not done.wait(poll):
+            if _client_is_dead(client):
+                q.put_nowait(RuntimeError("vLLM engine core exited unexpectedly"))
+                return
+
+    t = threading.Thread(target=_watch, daemon=True, name="vllm-dead-watcher")
+    t.start()
+    try:
+        yield
+    finally:
+        done.set()
+        t.join(timeout=1.0)
+
+
 class VLLMEngine(Engine):
     frees_trainer_memory = True  # the trainer moves its frozen weights off the GPU while vLLM samples
 
@@ -156,12 +203,16 @@ class VLLMEngine(Engine):
                 print("This vLLM cannot stop looping answers; --stop-loops has no effect")
 
         extra_llm = {"quantization": quantization} if quantization else {}
-        self.llm = LLM(
-            model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
-            enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
-            enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype, **extra_llm,
-        )
+        with _block_sigint():
+            self.llm = LLM(
+                model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
+                enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
+                enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype, **extra_llm,
+            )
         self.sleep_enabled, self.asleep, self.lora = sleep, False, None
+
+    def _engine_client(self):
+        return getattr(getattr(self.llm, "llm_engine", None), "engine_core", None)
 
     def set_adapter(self, path, version: int) -> None:
         from vllm.lora.request import LoRARequest
@@ -181,6 +232,12 @@ class VLLMEngine(Engine):
 
     def close(self) -> None:
         if hasattr(self, "llm"):
+            client = self._engine_client()
+            if client is not None and hasattr(client, "shutdown"):
+                try:
+                    client.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
             del self.llm
             import torch
 
@@ -193,7 +250,8 @@ class VLLMEngine(Engine):
         self.wake()
         extra = {"repetition_detection": self.loop_check} if self.loop_check else {}
         params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens, **extra)
-        outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, lora_request=self.lora, use_tqdm=False)
+        with _watch_dead_engine(self._engine_client()):
+            outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, lora_request=self.lora, use_tqdm=False)
         return [[(list(c.token_ids), c.text, _finish(c)) for c in o.outputs] for o in outs]
 
     def generate_eval(self, prompt_ids: list[list[int]], *, temperature: float, top_p: float, top_k: int,
@@ -202,8 +260,9 @@ class VLLMEngine(Engine):
 
         self.wake()
         params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens)
-        outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompt_ids], params,
-                                 lora_request=self.lora if use_lora else None, use_tqdm=True)
+        with _watch_dead_engine(self._engine_client()):
+            outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompt_ids], params,
+                                     lora_request=self.lora if use_lora else None, use_tqdm=True)
         return [[Sample(list(ids), list(c.token_ids), c.text, _finish(c)) for c in o.outputs]
                 for o, ids in zip(outs, prompt_ids)]
 
