@@ -268,3 +268,23 @@ def test_no_grad_checkpointing_flag():
 
     assert parse_args(["--out", "x"]).no_grad_checkpointing is False
     assert parse_args(["--out", "x", "--no-grad-checkpointing"]).no_grad_checkpointing is True
+
+
+def test_hf_engine_eos_guards_unk_and_list_eos():
+    from types import SimpleNamespace
+    from conlang_rl.rollout import HFEngine
+
+    class FakeTok:
+        eos_token_id = [2, 99]
+        unk_token_id = 0
+        pad_token_id = None
+
+        def get_vocab(self):
+            return {"<unk>": 0, "</s>": 2}  # no <|im_end|>
+
+        def convert_tokens_to_ids(self, tok):
+            return 0  # would return unk_token_id if called unguarded
+
+    eng = HFEngine(SimpleNamespace(tok=FakeTok()))
+    eos, pad = eng._eos_and_pad()
+    assert eos == {2, 99} and pad == 2

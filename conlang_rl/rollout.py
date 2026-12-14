@@ -229,11 +229,29 @@ class HFEngine(Engine):
     def wake(self) -> None:
         pass
 
+    def _eos_and_pad(self) -> tuple[set[int], int]:
+        tok = self.policy.tok
+        eos: set[int] = set()
+        if tok.eos_token_id is not None:
+            if isinstance(tok.eos_token_id, (list, tuple, set)):
+                eos.update(int(t) for t in tok.eos_token_id if t is not None)
+            else:
+                eos.add(int(tok.eos_token_id))
+        vocab = tok.get_vocab()
+        if "<|im_end|>" in vocab:
+            im_end = tok.convert_tokens_to_ids("<|im_end|>")
+            if im_end is not None and im_end != tok.unk_token_id:
+                eos.add(int(im_end))
+        if not eos:
+            raise ValueError("Tokenizer has no eos_token_id")
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else sorted(eos)[0]
+        return eos, int(pad_id)
+
     def _sample(self, prompts, n, temperature, top_p, max_tokens, top_k=0):
         import torch
 
         model, tok = self.policy.model, self.policy.tok
-        eos = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id} - {None}
+        eos, pad_id = self._eos_and_pad()
         model.eval()
         groups = []
         try:
@@ -242,7 +260,7 @@ class HFEngine(Engine):
                 with torch.no_grad():
                     out = model.generate(input_ids=x, attention_mask=torch.ones_like(x), do_sample=True, temperature=temperature,
                                          top_p=top_p, top_k=top_k, max_new_tokens=max_tokens, use_cache=True,
-                                         eos_token_id=sorted(eos), pad_token_id=sorted(eos)[0])
+                                         eos_token_id=sorted(eos), pad_token_id=pad_id)
                 samples = []
                 for row in out[:, len(ids):].tolist():
                     cut = next((i + 1 for i, t in enumerate(row) if t in eos), None)
