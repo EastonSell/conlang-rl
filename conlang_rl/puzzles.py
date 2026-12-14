@@ -37,11 +37,12 @@ class PuzzleStream:
     """
 
     def __init__(self, first_seed: int = 10**9, adaptive: bool = True, floor: float = 0.05, ema: float = 0.2,
-                 rng_seed: int = 0, mix: dict | None = None):
+                 rng_seed: int = 0, mix: dict | None = None, prior: dict | None = None):
         self.next_seed = first_seed
         self.adaptive, self.floor, self.ema = adaptive, floor, ema
         self.base = dict(mix) if mix else {b: SCRIPT_SHARE[b[1]] / 4 for b in BUCKETS}
-        self.pass_rate: dict[tuple, float | None] = {b: None for b in self.base}
+        # prior: a starting pass rate per bucket (e.g. the starting model's benchmark accuracy); None: unknown
+        self.pass_rate: dict[tuple, float | None] = {b: (prior or {}).get(b) for b in self.base}
         self.rng = random.Random(rng_seed)
         self.skipped = 0  # seeds that gave no puzzle or a test-split typology
 

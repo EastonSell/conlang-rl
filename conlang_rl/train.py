@@ -15,6 +15,16 @@ from collections import defaultdict
 from pathlib import Path
 
 DEFAULT_MODEL = "EastonS/qwen3-1.7b-conlang"
+# DEFAULT_MODEL's accuracy on the benchmark's 240 puzzles (2 samples each, 0.6 / 0.95 / 20, 7,168 tokens), per bucket:
+# the stream's starting pass rates, so the first steps already lean toward puzzles it can sometimes solve.
+DEFAULT_MODEL_PASS_RATE = {
+    ("grammar", "latin", "to_english"): 0.417, ("grammar", "latin", "to_language"): 0.283,
+    ("grammar", "hebrew", "to_english"): 0.067, ("grammar", "hebrew", "to_language"): 0.0,
+    ("grammar", "arabic", "to_english"): 0.100, ("grammar", "arabic", "to_language"): 0.067,
+    ("olympiad", "latin", "to_english"): 0.017, ("olympiad", "latin", "to_language"): 0.0,
+    ("olympiad", "hebrew", "to_english"): 0.0, ("olympiad", "hebrew", "to_language"): 0.0,
+    ("olympiad", "arabic", "to_english"): 0.0, ("olympiad", "arabic", "to_language"): 0.0,
+}
 
 
 def parse_args(argv=None):
@@ -45,6 +55,7 @@ def parse_args(argv=None):
     ap.add_argument("--ot-layers", type=int, default=4, help="top decoder layers whose projection gradients are sketched")
     ap.add_argument("--ot-modules", choices=("attn", "all"), default="attn", help="attn: q/k/v/o projections, as in the writeup; all: also the MLP")
     ap.add_argument("--no-adaptive", action="store_true", help="draw buckets by fixed shares instead of leaning toward half-solved ones")
+    ap.add_argument("--no-bucket-prior", action="store_true", help="start every bucket's pass rate as unknown instead of the default model's benchmark accuracy")
     ap.add_argument("--first-seed", type=int, default=10**9, help="generator seed of the first puzzle")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--engine", choices=("vllm", "hf"), default="vllm")
@@ -142,7 +153,8 @@ def main(argv=None) -> None:
         engine = HFEngine(policy)
     free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep
     force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if args.answer_tokens else None
-    stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, rng_seed=args.seed)
+    prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None
+    stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, rng_seed=args.seed, prior=prior)
     step = 0
     if resume:
         policy.load_state_dict(torch.load(resume / "optimizer.pt", map_location=policy.device, weights_only=False))

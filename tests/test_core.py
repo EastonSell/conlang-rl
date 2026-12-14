@@ -122,3 +122,15 @@ def test_benchmark_puzzles_are_all_held_out_typologies():
     for p in puzzles:
         t = p["typology"]
         assert ("free" if t["free_order"] else t["order"], t["case"]) in gen.HELD_OUT
+
+
+def test_prior_leans_toward_solvable_buckets():
+    from conlang_rl.train import DEFAULT_MODEL_PASS_RATE
+
+    assert set(DEFAULT_MODEL_PASS_RATE) == set(BUCKETS)
+    s = PuzzleStream(prior=DEFAULT_MODEL_PASS_RATE)
+    w = s.weights()
+    olympiad = sum(v for b, v in w.items() if b[0] == "olympiad") / sum(w.values())
+    assert 0.1 < olympiad < 0.3  # down from about half, and never zero
+    s.update(("grammar", "latin", "to_english"), 0.0)
+    assert 0.3 < s.pass_rate[("grammar", "latin", "to_english")] < 0.417  # the prior is averaged with what is seen
