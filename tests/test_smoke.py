@@ -288,3 +288,17 @@ def test_hf_engine_eos_guards_unk_and_list_eos():
     eng = HFEngine(SimpleNamespace(tok=FakeTok()))
     eos, pad = eng._eos_and_pad()
     assert eos == {2, 99} and pad == 2
+
+
+def test_hf_batched_left_padded_generation(tiny_model):
+    from conlang_rl.policy import Policy
+    from conlang_rl.rollout import HFEngine
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    eng = HFEngine(pol, batch_size=2)
+    p1 = pol.chat_ids("short")
+    p2 = pol.chat_ids("a much longer prompt for left padding across batches")
+    groups = eng.generate([p1, p2], n=2, temperature=0.8, top_p=0.95, max_tokens=6, top_k=10)
+    assert len(groups) == 2 and all(len(g) == 2 for g in groups)
+    groups_greedy = eng.generate([p1, p2], n=1, temperature=0.0, top_p=1.0, max_tokens=4)
+    assert len(groups_greedy) == 2 and all(len(g) == 1 for g in groups_greedy)

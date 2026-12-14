@@ -18,20 +18,40 @@ def main(argv=None) -> None:
         print(f"\n## {run}")
         metrics = [json.loads(l) for l in open(run / "metrics.jsonl", encoding="utf-8")] if (run / "metrics.jsonl").exists() else []
         if metrics:
-            last = metrics[-10:]
-            print(f"training: {metrics[-1]['step']} steps; last {len(last)} steps: pass rate {statistics.fmean(m['pass_rate'] for m in last):.3f}, "
-                  f"cut off {statistics.fmean(m['cut_off'] for m in last):.3f}, {statistics.fmean(m['mean_tokens'] for m in last):,.0f} tokens per answer")
+            total_hrs = sum(m.get("seconds", {}).get("total", 0) for m in metrics) / 3600
+            first = metrics[: min(10, len(metrics))]
+            last = metrics[-min(10, len(metrics)):]
+            tok_s_vals = [
+                m["tokens_per_second"] if "tokens_per_second" in m else m.get("gen_tok_s")
+                for m in metrics
+                if (m.get("tokens_per_second") is not None or m.get("gen_tok_s") is not None)
+            ]
+            ent_vals = [m["entropy_est"] for m in last if m.get("entropy_est") is not None]
+            speed_str = f", avg {statistics.fmean(tok_s_vals):,.0f} tok/s" if tok_s_vals else ""
+            ent_str = f", H {statistics.fmean(ent_vals):.2f}" if ent_vals else ""
+            print(
+                f"training: {metrics[-1]['step']} steps ({total_hrs:.2f}h{speed_str}); "
+                f"first {len(first)} -> last {len(last)} steps: "
+                f"pass {statistics.fmean(m['pass_rate'] for m in first):.3f} -> {statistics.fmean(m['pass_rate'] for m in last):.3f}, "
+                f"cut off {statistics.fmean(m['cut_off'] for m in first):.3f} -> {statistics.fmean(m['cut_off'] for m in last):.3f}, "
+                f"{statistics.fmean(m['mean_tokens'] for m in last):,.0f} tok/ans{ent_str}"
+            )
         evals = sorted((run / "eval").glob("step_*.json"), key=lambda p: int(p.stem.split("_")[1]))
         if not evals:
-            print("no benchmark scores yet (run conlang_rl.evaluate --watch on this run)")
+            print("no benchmark scores yet (run conlang_rl.evaluate --watch on this run, or pass --eval-every)")
             continue
-        print("| step | accuracy | grammar | olympiad | latin | hebrew | arabic | answered | cut off |")
-        print("|---|---|---|---|---|---|---|---|---|")
-        for e in evals:
-            s = json.loads(e.read_text())
+        parsed = [(int(e.stem.split("_")[1]), json.loads(e.read_text())) for e in evals]
+        best_step = max(parsed, key=lambda x: x[1]["accuracy"])[0]
+        print("| step | accuracy | grammar | olympiad | latin | hebrew | arabic | answered | cut off | n |")
+        print("|---|---|---|---|---|---|---|---|---|---|")
+        for step_n, s in parsed:
             bm, bs = s["by_mode"], s["by_script"]
-            print(f"| {e.stem.split('_')[1]} | {s['accuracy']:.3f} ± {s['ci95']:.3f} | {bm.get('grammar', 0):.3f} | {bm.get('olympiad', 0):.3f} | "
-                  f"{bs.get('latin', 0):.3f} | {bs.get('hebrew', 0):.3f} | {bs.get('arabic', 0):.3f} | {s['answered']:.2f} | {s['cut_off']:.2f} |")
+            mark = " *" if step_n == best_step and len(parsed) > 1 else ""
+            print(
+                f"| {step_n}{mark} | {s['accuracy']:.3f} ± {s['ci95']:.3f} | {bm.get('grammar', 0):.3f} | {bm.get('olympiad', 0):.3f} | "
+                f"{bs.get('latin', 0):.3f} | {bs.get('hebrew', 0):.3f} | {bs.get('arabic', 0):.3f} | "
+                f"{s['answered']:.2f} | {s['cut_off']:.2f} | {s.get('puzzles', 240)} |"
+            )
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ and update a LoRA adapter with group-relative advantages. --method grad-ot adds 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shutil
 import signal
@@ -61,6 +62,7 @@ def parse_args(argv=None):
     ap.add_argument("--first-seed", type=int, default=10**9, help="generator seed of the first puzzle")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--engine", choices=("vllm", "hf"), default="vllm")
+    ap.add_argument("--hf-batch-size", type=int, default=16, help="batch size for --engine hf generation")
     ap.add_argument("--gpu", default="largest", help="largest, smallest, or an nvidia-smi index")
     ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
     ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")
@@ -213,6 +215,9 @@ def main(argv=None) -> None:
     else:
         dtype = torch.float32
 
+    if args.engine == "vllm" and sys.platform == "win32" and importlib.util.find_spec("vllm") is None:
+        raise SystemExit("vLLM only runs on Linux/WSL2. Run inside WSL2 Ubuntu (see README), or pass --engine hf for native Windows CUDA.")
+
     if args.max_model_len is None:
         train_need = args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
         eval_need = args.eval_max_tokens if args.eval_every > 0 else 0
@@ -247,7 +252,7 @@ def main(argv=None) -> None:
                     grad_checkpointing=not args.no_grad_checkpointing, logit_chunk=args.logit_chunk,
                     sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature)
     if engine is None:
-        engine = HFEngine(policy)
+        engine = HFEngine(policy, batch_size=args.hf_batch_size)
     free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep
     force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if args.answer_tokens else None
     prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None

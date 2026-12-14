@@ -213,12 +213,13 @@ def _finish(c) -> str:
 
 
 class HFEngine(Engine):
-    """Sampling with transformers on the policy itself: slow, for tests and machines without vLLM."""
+    """Sampling with transformers on the policy itself: batched left-padded for tests, CPU, and native Windows."""
 
     frees_trainer_memory = False
 
-    def __init__(self, policy):
+    def __init__(self, policy, batch_size: int = 16):
         self.policy = policy
+        self.batch_size = max(1, int(batch_size))
 
     def set_adapter(self, path, version: int) -> None:  # the policy is the live model already
         pass
@@ -252,22 +253,40 @@ class HFEngine(Engine):
 
         model, tok = self.policy.model, self.policy.tok
         eos, pad_id = self._eos_and_pad()
+        eos_sorted = sorted(eos)
+        flat: list[tuple[int, list[int]]] = [(gi, ids) for gi, ids in enumerate(prompts) for _ in range(n)]
+        groups: list[list[tuple[list[int], str, str]]] = [[] for _ in prompts]
+        was_training = model.training
         model.eval()
-        groups = []
         try:
-            for ids in prompts:
-                x = torch.tensor([ids] * n, device=self.policy.device)
+            for start in range(0, len(flat), self.batch_size):
+                chunk = flat[start:start + self.batch_size]
+                max_len = max(len(ids) for _, ids in chunk)
+                x = torch.full((len(chunk), max_len), pad_id, dtype=torch.long, device=self.policy.device)
+                attn = torch.zeros((len(chunk), max_len), dtype=torch.long, device=self.policy.device)
+                for row_i, (_, ids) in enumerate(chunk):
+                    x[row_i, max_len - len(ids):] = torch.tensor(ids, dtype=torch.long, device=self.policy.device)
+                    attn[row_i, max_len - len(ids):] = 1
+                gen_kw = dict(
+                    input_ids=x,
+                    attention_mask=attn,
+                    max_new_tokens=max_tokens,
+                    use_cache=True,
+                    eos_token_id=eos_sorted,
+                    pad_token_id=pad_id,
+                )
+                if temperature > 0:
+                    gen_kw.update(do_sample=True, temperature=temperature, top_p=top_p, top_k=top_k)
+                else:
+                    gen_kw.update(do_sample=False)
                 with torch.no_grad():
-                    out = model.generate(input_ids=x, attention_mask=torch.ones_like(x), do_sample=True, temperature=temperature,
-                                         top_p=top_p, top_k=top_k, max_new_tokens=max_tokens, use_cache=True,
-                                         eos_token_id=sorted(eos), pad_token_id=pad_id)
-                samples = []
-                for row in out[:, len(ids):].tolist():
+                    out = model.generate(**gen_kw)
+                for (gi, _), row in zip(chunk, out[:, max_len:].tolist()):
                     cut = next((i + 1 for i, t in enumerate(row) if t in eos), None)
                     comp = row[:cut] if cut else row
                     text = tok.decode([t for t in comp if t not in eos], skip_special_tokens=False)
-                    samples.append((comp, text, "stop" if cut else "length"))
-                groups.append(samples)
+                    groups[gi].append((comp, text, "stop" if cut else "length"))
         finally:
-            model.train()
+            if was_training:
+                model.train()
         return groups
