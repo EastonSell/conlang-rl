@@ -971,3 +971,62 @@ def test_stop_during_sample_and_save_every_zero(tiny_model, tmp_path, monkeypatc
                 "--answer-tokens", "0", "--save-every", "0", "--ot-layers", "2"])
     assert not (out_zero / "checkpoints" / "step_1").exists()
     assert (out_zero / "checkpoints" / "step_2" / "state.json").exists()
+
+
+def test_sketch_empty_completion_returns_zero_vector(tiny_model):
+    from conlang_rl.grad_ot import scores
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    before = [p.requires_grad for p in pol.params]
+    prompt = torch.tensor(pol.chat_ids("hello"))
+    u = pol.sketch(prompt, len(prompt), dim=64, seed=3)
+    assert u.shape == (64,) and u.dtype == torch.float32 and torch.equal(u, torch.zeros(64))
+    assert [p.requires_grad for p in pol.params] == before
+    assert all(not w.requires_grad for w in pol.sketch_weights)
+
+    non_empty = pol.sketch(torch.tensor(pol.chat_ids("hello") + [11, 22]), len(prompt), dim=64, seed=3)
+    sk = torch.stack([non_empty, u])
+    s, stats = scores(sk, [True, False], [2, 0])
+    assert len(s) == 2 and "ot_w1" in stats
+
+
+def test_non_finite_grad_skips_scheduler_and_writes_valid_json(tiny_model, monkeypatch):
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, lr=1e-4, warmup_steps=3, sketch_layers=2)
+    ids = torch.tensor(pol.chat_ids("p1") + [11, 22, 33, 44])
+    items = [(ids, len(ids) - 4, 1.0, None)]
+    epoch_before = pol.sched.last_epoch
+    lr_before = pol.sched.get_last_lr()[0]
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **kw: torch.tensor(float("inf")))
+    out = pol.update(items)
+    assert out["stepped"] is False
+    assert out["grad_norm"] is None
+    assert out["non_finite_grad"] is True
+    assert pol.sched.last_epoch == epoch_before
+    assert pol.sched.get_last_lr()[0] == pytest.approx(lr_before)
+    json.dumps(out, allow_nan=False)
+
+
+def test_latest_checkpoint_skips_incomplete_and_non_numeric(tiny_model, tmp_path):
+    from conlang_rl import train
+    from conlang_rl.policy import Policy
+    from conlang_rl.puzzles import PuzzleStream
+
+    assert train.latest_checkpoint(tmp_path / "missing") is None
+
+    out = tmp_path / "ckpts"
+    (out / "checkpoints").mkdir(parents=True)
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    stream = PuzzleStream()
+    train.save_checkpoint(out, 2, pol, stream, keep_checkpoints=0)
+
+    (out / "checkpoints" / "step_5").mkdir()
+    (out / "checkpoints" / "step_6").mkdir()
+    (out / "checkpoints" / "step_6" / "state.json").write_text("{}")
+    (out / "checkpoints" / "step_backup").mkdir()
+
+    got = train.latest_checkpoint(out)
+    assert got is not None and got.name == "step_2"

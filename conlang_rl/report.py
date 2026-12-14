@@ -16,7 +16,11 @@ def main(argv=None) -> None:
         raise SystemExit("usage: python -m conlang_rl.report RUN [RUN ...]")
     for run in runs:
         print(f"\n## {run}")
-        metrics = [json.loads(l) for l in open(run / "metrics.jsonl", encoding="utf-8")] if (run / "metrics.jsonl").exists() else []
+        if (run / "metrics.jsonl").exists():
+            with open(run / "metrics.jsonl", encoding="utf-8") as f:
+                metrics = [json.loads(l) for l in f if l.strip()]
+        else:
+            metrics = []
         if metrics:
             total_hrs = sum(m.get("seconds", {}).get("total", 0) for m in metrics) / 3600
             first = metrics[: min(10, len(metrics))]

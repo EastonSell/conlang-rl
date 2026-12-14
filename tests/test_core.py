@@ -300,3 +300,34 @@ def test_prior_leans_toward_solvable_buckets():
     s.update(("grammar", "latin", "to_english"), 0.0)
     start = DEFAULT_MODEL_PASS_RATE[("grammar", "latin", "to_english")]
     assert 0.5 * start < s.pass_rate[("grammar", "latin", "to_english")] < start  # the prior is averaged with what is seen
+
+
+def test_evaluate_adapter_reads_lora_rank(tmp_path):
+    from conlang_rl.evaluate import _adapter_lora_rank
+
+    assert _adapter_lora_rank(None, 32) == 32
+    ad = tmp_path / "adapter"
+    ad.mkdir()
+    assert _adapter_lora_rank(str(ad), 32) == 32
+    (ad / "adapter_config.json").write_text('{"r": 64}', encoding="utf-8")
+    assert _adapter_lora_rank(str(ad), 32) == 64
+    assert _adapter_lora_rank(str(ad), 128) == 128
+    (ad / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+    assert _adapter_lora_rank(str(ad), 32) == 32
+    (ad / "adapter_config.json").write_text("{broken", encoding="utf-8")
+    assert _adapter_lora_rank(str(ad), 32) == 32
+
+
+def test_report_ignores_blank_lines_in_metrics(tmp_path, capsys):
+    import json
+    from conlang_rl import report
+
+    run = tmp_path / "run_blank"
+    run.mkdir()
+    r1 = json.dumps({"step": 1, "pass_rate": 0.1, "cut_off": 0.2, "mean_tokens": 1000, "seconds": {"total": 60}})
+    r2 = json.dumps({"step": 2, "pass_rate": 0.2, "cut_off": 0.1, "mean_tokens": 900, "seconds": {"total": 60}})
+    (run / "metrics.jsonl").write_text(f"{r1}\n\n   \n{r2}\n\n", encoding="utf-8")
+
+    report.main([str(run)])
+    out = capsys.readouterr().out
+    assert "2 steps" in out

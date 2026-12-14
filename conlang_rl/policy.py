@@ -202,6 +202,8 @@ class Policy:
     def sketch(self, ids: torch.Tensor, n_prompt: int, dim: int = 512, seed: int = 0, mask: torch.Tensor | None = None) -> torch.Tensor:
         """u(y): the CountSketched gradient of the mean completion log-probability (over the tokens in mask) with
         respect to the top layers' projection weights, on the unit sphere (CPU)."""
+        if len(ids) <= n_prompt:
+            return torch.zeros(dim, dtype=torch.float32)
         flags = [p.requires_grad for p in self.params]
         for p in self.params:
             p.requires_grad_(False)
@@ -336,15 +338,20 @@ class Policy:
                 any_stepped = any_stepped or stepped
 
         n_steps = max(1, len(grad_norms))
-        self.sched.step()
+        if any_stepped:
+            self.sched.step()
+        mean_gn = sum(grad_norms) / n_steps
+        gn_finite = math.isfinite(mean_gn)
         out = {
             "pg_loss": pg_sum / n_steps,
             "kl": kl_sum / n_steps,
-            "grad_norm": sum(grad_norms) / n_steps,
+            "grad_norm": mean_gn if gn_finite else None,
             "stepped": any_stepped,
             "lr": self.sched.get_last_lr()[0],
             "mean_nll": round(nll_sum / max(1.0, tok_total), 4),
         }
+        if not gn_finite:
+            out["non_finite_grad"] = True
         if not (math.isfinite(pg_sum) and math.isfinite(kl_sum)):
             out["non_finite_loss"] = True
         if use_clip:

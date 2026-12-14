@@ -145,6 +145,19 @@ class Scorer:
         return summary
 
 
+def _adapter_lora_rank(adapter: str | None, fallback: int) -> int:
+    if adapter:
+        cfg_path = Path(adapter) / "adapter_config.json"
+        if cfg_path.exists():
+            try:
+                r = json.loads(cfg_path.read_text(encoding="utf-8")).get("r")
+                if isinstance(r, int) and not isinstance(r, bool) and r > 0:
+                    return max(fallback, r)
+            except (OSError, ValueError):
+                pass
+    return fallback
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     from . import gpus
@@ -178,7 +191,8 @@ def main(argv=None) -> None:
         model = args.model or DEFAULT_MODEL
         out = Path(args.out or "runs/eval")
         tag = Path(args.adapter).parent.name if args.adapter else "start"
-        Scorer(args, model, lora=bool(args.adapter), enable_thinking=not args.no_thinking).score(args.adapter, tag, out)
+        lora_rank = _adapter_lora_rank(args.adapter, args.lora_rank)
+        Scorer(args, model, lora=bool(args.adapter), lora_rank=lora_rank, enable_thinking=not args.no_thinking).score(args.adapter, tag, out)
 
 
 if __name__ == "__main__":
