@@ -1008,3 +1008,25 @@ def test_non_finite_grad_skips_scheduler_and_writes_valid_json(tiny_model, monke
     assert pol.sched.last_epoch == epoch_before
     assert pol.sched.get_last_lr()[0] == pytest.approx(lr_before)
     json.dumps(out, allow_nan=False)
+
+
+def test_latest_checkpoint_skips_incomplete_and_non_numeric(tiny_model, tmp_path):
+    from conlang_rl import train
+    from conlang_rl.policy import Policy
+    from conlang_rl.puzzles import PuzzleStream
+
+    assert train.latest_checkpoint(tmp_path / "missing") is None
+
+    out = tmp_path / "ckpts"
+    (out / "checkpoints").mkdir(parents=True)
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    stream = PuzzleStream()
+    train.save_checkpoint(out, 2, pol, stream, keep_checkpoints=0)
+
+    (out / "checkpoints" / "step_5").mkdir()
+    (out / "checkpoints" / "step_6").mkdir()
+    (out / "checkpoints" / "step_6" / "state.json").write_text("{}")
+    (out / "checkpoints" / "step_backup").mkdir()
+
+    got = train.latest_checkpoint(out)
+    assert got is not None and got.name == "step_2"

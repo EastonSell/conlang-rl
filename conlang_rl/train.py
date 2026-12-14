@@ -142,8 +142,13 @@ def vllm_memory_share(reserve_gib: float = 1.5) -> float:
 
 
 def latest_checkpoint(out: Path):
-    ckpts = sorted((out / "checkpoints").glob("step_*"), key=lambda p: int(p.name.split("_")[1]))
-    return ckpts[-1] if ckpts else None
+    ckpts = []
+    for p in (out / "checkpoints").glob("step_*"):
+        suffix = p.name.split("_", 1)[1]
+        if suffix.isdigit() and (p / "state.json").exists() and (p / "optimizer.pt").exists() and (p / "adapter").is_dir():
+            ckpts.append((int(suffix), p))
+    ckpts.sort(key=lambda x: x[0])
+    return ckpts[-1][1] if ckpts else None
 
 
 def fmt_min(seconds: float) -> str:
