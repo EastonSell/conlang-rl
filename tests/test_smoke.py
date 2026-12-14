@@ -302,3 +302,27 @@ def test_hf_batched_left_padded_generation(tiny_model):
     assert len(groups) == 2 and all(len(g) == 2 for g in groups)
     groups_greedy = eng.generate([p1, p2], n=1, temperature=0.0, top_p=1.0, max_tokens=4)
     assert len(groups_greedy) == 2 and all(len(g) == 1 for g in groups_greedy)
+
+
+def test_no_thinking_and_template_fallback(tiny_model):
+    from types import SimpleNamespace
+    from conlang_rl.policy import Policy, _find_decoder_and_layers
+
+    pol_off = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2, enable_thinking=False)
+    ids_off = pol_off.chat_ids("hello")
+    text_off = pol_off.tok.decode(ids_off, skip_special_tokens=False)
+    assert "<think>" in text_off and "</think>" in text_off
+
+    orig_apply = pol_off.tok.apply_chat_template
+
+    def strict_template(msgs, **kwargs):
+        if "enable_thinking" in kwargs:
+            raise TypeError("unexpected keyword argument 'enable_thinking'")
+        return orig_apply(msgs, **kwargs)
+
+    pol_off.tok.apply_chat_template = strict_template
+    assert len(pol_off.chat_ids("hello")) > 0
+
+    gpt_like = SimpleNamespace(transformer=SimpleNamespace(h=["l0", "l1"]), lm_head="head")
+    dec, layers, head = _find_decoder_and_layers(gpt_like)
+    assert dec is gpt_like.transformer and layers == ["l0", "l1"] and head == "head"

@@ -66,8 +66,11 @@ def parse_args(argv=None):
     ap.add_argument("--gpu", default="largest", help="largest, smallest, or an nvidia-smi index")
     ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
     ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")
+    ap.add_argument("--vllm-quantization", default=None, help="optional vLLM quantization (e.g. fp8 or bitsandbytes for larger models)")
     ap.add_argument("--no-vllm-sleep", action="store_true", help="keep vLLM's memory while training (needs a lower --vllm-memory)")
     ap.add_argument("--no-grad-checkpointing", action="store_true", help="disable activation checkpointing for faster training when VRAM allows")
+    ap.add_argument("--no-thinking", action="store_true", help="disable thinking mode in chat template")
+    ap.add_argument("--load-in-4bit", action="store_true", help="load base model in 4-bit NF4 QLoRA (needs bitsandbytes; allows 4B-8B models on 16 GB)")
     ap.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs in vLLM: less memory, slower")
     ap.add_argument("--logit-chunk", type=int, default=512)
     ap.add_argument("--save-every", type=int, default=10)
@@ -241,7 +244,7 @@ def main(argv=None) -> None:
         try:
             engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
                                 seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=kv,
-                                stop_loops=not args.no_stop_loops)
+                                stop_loops=not args.no_stop_loops, quantization=args.vllm_quantization)
         except Exception:
             if kv.startswith("fp8"):
                 print("vLLM failed to start with the fp8 KV cache; run again with --kv-cache-dtype auto", flush=True)
@@ -250,11 +253,12 @@ def main(argv=None) -> None:
     policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
                     warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
                     grad_checkpointing=not args.no_grad_checkpointing, logit_chunk=args.logit_chunk,
-                    sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature)
+                    sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature,
+                    enable_thinking=not args.no_thinking, load_in_4bit=args.load_in_4bit)
     if engine is None:
         engine = HFEngine(policy, batch_size=args.hf_batch_size)
-    free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep
-    force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if args.answer_tokens else None
+    free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep and not args.load_in_4bit
+    force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if (args.answer_tokens and not args.no_thinking) else None
     prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None
     stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, rng_seed=args.seed, prior=prior)
     step = 0

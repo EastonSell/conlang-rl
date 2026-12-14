@@ -38,6 +38,7 @@ def parse_args(argv=None):
     ap.add_argument("--lora-rank", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0, help="score only the first N puzzles (0: all 240)")
     ap.add_argument("--stratified", action="store_true", help="when --limit > 0, draw a stratified sample across all cells")
+    ap.add_argument("--no-thinking", action="store_true", help="disable thinking mode in chat template")
     ap.add_argument("--poll", type=int, default=120, help="seconds between looks for new checkpoints")
     ap.add_argument("--seed", type=int, default=0)
     return ap.parse_args(argv)
@@ -72,7 +73,7 @@ def summarize(graded: list[dict]) -> dict:
 
 
 class Scorer:
-    def __init__(self, args, model: str, lora: bool, *, lora_rank: int | None = None):
+    def __init__(self, args, model: str, lora: bool, *, lora_rank: int | None = None, enable_thinking: bool = True):
         import os
 
         from transformers import AutoTokenizer
@@ -98,7 +99,11 @@ class Scorer:
         tok = AutoTokenizer.from_pretrained(model)
         self.prompts = []
         for p in self.puzzles:
-            text = tok.apply_chat_template([{"role": "user", "content": p["prompt"]}], tokenize=False, add_generation_prompt=True, enable_thinking=True)
+            msgs = [{"role": "user", "content": p["prompt"]}]
+            try:
+                text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+            except TypeError:
+                text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             self.prompts.append({"prompt_token_ids": tok(text, add_special_tokens=False)["input_ids"]})
         rank = lora_rank if lora_rank is not None else args.lora_rank
         kw: dict = dict(enable_lora=True, max_lora_rank=rank, max_loras=1) if lora else {}
@@ -150,8 +155,9 @@ def main(argv=None) -> None:
         config = json.loads((run / "config.json").read_text()) if (run / "config.json").exists() else {}
         model = args.model or config.get("model", DEFAULT_MODEL)
         lora_rank = config.get("lora_r", args.lora_rank)
+        enable_thinking = (not args.no_thinking) and (not config.get("no_thinking", False))
         out = Path(args.out) if args.out else run / "eval"
-        scorer = Scorer(args, model, lora=True, lora_rank=lora_rank)
+        scorer = Scorer(args, model, lora=True, lora_rank=lora_rank, enable_thinking=enable_thinking)
         if not (out / "step_0.json").exists():
             scorer.score(None, "step_0", out)
         while True:
@@ -172,7 +178,7 @@ def main(argv=None) -> None:
         model = args.model or DEFAULT_MODEL
         out = Path(args.out or "runs/eval")
         tag = Path(args.adapter).parent.name if args.adapter else "start"
-        Scorer(args, model, lora=bool(args.adapter)).score(args.adapter, tag, out)
+        Scorer(args, model, lora=bool(args.adapter), enable_thinking=not args.no_thinking).score(args.adapter, tag, out)
 
 
 if __name__ == "__main__":

@@ -135,7 +135,8 @@ class VLLMEngine(Engine):
     frees_trainer_memory = True  # the trainer moves its frozen weights off the GPU while vLLM samples
 
     def __init__(self, model: str, *, max_model_len: int, gpu_memory_utilization: float, lora_rank: int, seed: int,
-                 sleep: bool, enforce_eager: bool = False, kv_cache_dtype: str = "auto", stop_loops: bool = True):
+                 sleep: bool, enforce_eager: bool = False, kv_cache_dtype: str = "auto", stop_loops: bool = True,
+                 quantization: str | None = None):
         dtype = vllm_dtype()
         if dtype == "half":
             os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")  # as on the Kaggle T4s
@@ -154,10 +155,11 @@ class VLLMEngine(Engine):
             except ImportError:
                 print("This vLLM cannot stop looping answers; --stop-loops has no effect")
 
+        extra_llm = {"quantization": quantization} if quantization else {}
         self.llm = LLM(
             model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
             enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
-            enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype,
+            enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype, **extra_llm,
         )
         self.sleep_enabled, self.asleep, self.lora = sleep, False, None
 

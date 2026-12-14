@@ -1,6 +1,7 @@
 """The policy: the model with a trainable LoRA adapter, its log-probabilities, gradient sketches and updates."""
 from __future__ import annotations
 
+import importlib.util
 import torch
 from torch.utils.checkpoint import checkpoint
 
@@ -27,15 +28,37 @@ def _fused_attention_works(device: torch.device, dtype: torch.dtype) -> bool:
         return False
 
 
+def _find_decoder_and_layers(inner):
+    """Locate (decoder, layers, lm_head) across Qwen/Llama/Mistral/Gemma/GPT-style causal LMs."""
+    lm_head = getattr(inner, "lm_head", None) or inner.get_output_embeddings()
+    if hasattr(inner, "language_model") and hasattr(inner.language_model, "model"):
+        decoder = inner.language_model.model
+        layers = getattr(decoder, "layers", None)
+    elif hasattr(inner, "model") and hasattr(inner.model, "layers"):
+        decoder = inner.model
+        layers = inner.model.layers
+    elif hasattr(inner, "transformer") and hasattr(inner.transformer, "h"):
+        decoder = inner.transformer
+        layers = inner.transformer.h
+    else:
+        raise AttributeError(f"Cannot locate decoder layers on {type(inner).__name__}")
+    if lm_head is None:
+        raise AttributeError(f"Cannot locate lm_head on {type(inner).__name__}")
+    return decoder, list(layers), lm_head
+
+
 class Policy:
     def __init__(self, model_name: str, device: str, dtype: torch.dtype, *, lora_r: int = 32, lora_alpha: int = 64,
                  lr: float = 1e-5, warmup_steps: int = 3, adapter: str | None = None, grad_checkpointing: bool = True,
-                 logit_chunk: int = 512, sketch_layers: int = 4, sketch_modules: str = "attn", temperature: float = 1.0):
+                 logit_chunk: int = 512, sketch_layers: int = 4, sketch_modules: str = "attn", temperature: float = 1.0,
+                 enable_thinking: bool = True, load_in_4bit: bool = False):
         from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.device, self.dtype, self.logit_chunk = torch.device(device), dtype, logit_chunk
         self.temperature = temperature  # log-probabilities of the distribution answers are sampled from
+        self.enable_thinking = enable_thinking
+        self.load_in_4bit = load_in_4bit
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -50,9 +73,23 @@ class Policy:
                 torch.backends.cuda.enable_math_sdp(True)
                 print("No fused attention kernel for this GPU and dtype: using the math kernel, which needs more memory on long answers")
         self.tok = AutoTokenizer.from_pretrained(model_name)
-        base = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype, attn_implementation="sdpa")
+        load_kwargs: dict = {"dtype": dtype, "attn_implementation": "sdpa"}
+        if load_in_4bit:
+            if importlib.util.find_spec("bitsandbytes") is None:
+                raise SystemExit("4-bit QLoRA (--load-in-4bit) requires bitsandbytes: uv pip install bitsandbytes")
+            from transformers import BitsAndBytesConfig
+
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=dtype,
+            )
+            load_kwargs["device_map"] = {"": self.device}
+        base = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
         base.config.use_cache = False
-        base.to(self.device)
+        if not load_in_4bit:
+            base.to(self.device)
         if grad_checkpointing:
             if hasattr(base, "activation_checkpointing_enable"):  # transformers 5.2x name
                 base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
@@ -66,19 +103,28 @@ class Policy:
         self.model.train()
         self.params = [p for p in self.model.parameters() if p.requires_grad]
         inner = self.model.get_base_model()
-        self.decoder, self.lm_head = inner.model, inner.lm_head
+        self.decoder, self._layers, self.lm_head = _find_decoder_and_layers(inner)
         names = SKETCH_MODULES[sketch_modules]
-        self.sketch_weights = [
-            module.base_layer.weight
-            for layer in self.decoder.layers[-sketch_layers:]
-            for name, module in layer.named_modules()
-            if name.rsplit(".", 1)[-1] in names and hasattr(module, "base_layer")
-        ]
+        if load_in_4bit:
+            self.sketch_weights = [
+                p
+                for layer in self._layers[-sketch_layers:]
+                for name, module in layer.named_modules()
+                if name.rsplit(".", 1)[-1] in names and hasattr(module, "lora_A")
+                for p in module.parameters() if p.requires_grad
+            ]
+        else:
+            self.sketch_weights = [
+                module.base_layer.weight
+                for layer in self._layers[-sketch_layers:]
+                for name, module in layer.named_modules()
+                if name.rsplit(".", 1)[-1] in names and hasattr(module, "base_layer")
+            ]
         self.frozen = [p for p in self.model.parameters() if not p.requires_grad]
         self._host: list[torch.Tensor] | None = None  # CPU copies of the frozen weights, made at the first offload
         self.offloaded = False
         opt_kw = {"lr": lr, "betas": (0.9, 0.99), "weight_decay": 0.0}
-        if self.device.type == "cuda":
+        if self.device.type == "cuda" and not load_in_4bit:
             try:
                 self.opt = torch.optim.AdamW(self.params, fused=True, **opt_kw)
             except (TypeError, RuntimeError):
@@ -91,7 +137,7 @@ class Policy:
     def offload(self) -> None:
         """Move the frozen base weights to CPU memory so vLLM can use the GPU while it samples. They never change, so
         the CPU copy is made once and moving them back is one copy per step. The adapter and optimizer state stay."""
-        if self.device.type != "cuda" or self.offloaded:
+        if self.device.type != "cuda" or self.offloaded or self.load_in_4bit:
             return
         if self._host is None:
             self._host = []
@@ -116,8 +162,12 @@ class Policy:
         self.offloaded = False
 
     def chat_ids(self, prompt: str) -> list[int]:
-        """The puzzle as one user message, thinking on: what the benchmark sends."""
-        text = self.tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=True)
+        """The puzzle as one user message (with thinking enabled by default when supported)."""
+        msgs = [{"role": "user", "content": prompt}]
+        try:
+            text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=self.enable_thinking)
+        except TypeError:
+            text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         return self.tok(text, add_special_tokens=False)["input_ids"]
 
     def completion_logprobs(self, ids: torch.Tensor, n_prompt: int) -> torch.Tensor:
@@ -142,10 +192,10 @@ class Policy:
         for w in self.sketch_weights:
             w.requires_grad_(True)
         dec_gc = getattr(self.decoder, "gradient_checkpointing", None)
-        layer_gcs = [getattr(layer, "gradient_checkpointing", None) for layer in self.decoder.layers]
+        layer_gcs = [getattr(layer, "gradient_checkpointing", None) for layer in self._layers]
         if dec_gc is not None:
             self.decoder.gradient_checkpointing = False
-        for layer, g in zip(self.decoder.layers, layer_gcs):
+        for layer, g in zip(self._layers, layer_gcs):
             if g is not None:
                 layer.gradient_checkpointing = False
         try:
@@ -159,7 +209,7 @@ class Policy:
         finally:
             if dec_gc is not None:
                 self.decoder.gradient_checkpointing = dec_gc
-            for layer, g in zip(self.decoder.layers, layer_gcs):
+            for layer, g in zip(self._layers, layer_gcs):
                 if g is not None:
                     layer.gradient_checkpointing = g
             for w in self.sketch_weights:
