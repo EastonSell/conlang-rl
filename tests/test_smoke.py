@@ -989,3 +989,22 @@ def test_sketch_empty_completion_returns_zero_vector(tiny_model):
     sk = torch.stack([non_empty, u])
     s, stats = scores(sk, [True, False], [2, 0])
     assert len(s) == 2 and "ot_w1" in stats
+
+
+def test_non_finite_grad_skips_scheduler_and_writes_valid_json(tiny_model, monkeypatch):
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, lr=1e-4, warmup_steps=3, sketch_layers=2)
+    ids = torch.tensor(pol.chat_ids("p1") + [11, 22, 33, 44])
+    items = [(ids, len(ids) - 4, 1.0, None)]
+    epoch_before = pol.sched.last_epoch
+    lr_before = pol.sched.get_last_lr()[0]
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **kw: torch.tensor(float("inf")))
+    out = pol.update(items)
+    assert out["stepped"] is False
+    assert out["grad_norm"] is None
+    assert out["non_finite_grad"] is True
+    assert pol.sched.last_epoch == epoch_before
+    assert pol.sched.get_last_lr()[0] == pytest.approx(lr_before)
+    json.dumps(out, allow_nan=False)

@@ -629,7 +629,10 @@ def _run_main(args, out: Path) -> None:
                     + (f"pc {mean_pc:.3f} | " if mean_pc is not None else "")
                     + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)} (correct-mixed {correct_mixed})")
             if upd.get("stepped"):
-                line += f" | pg {upd['pg_loss']:+.4f} | nll {upd['mean_nll']:.2f} | gnorm {upd['grad_norm']:.3f}"
+                gn_str = f"{upd['grad_norm']:.3f}" if upd.get("grad_norm") is not None else "non-finite"
+                line += f" | pg {upd['pg_loss']:+.4f} | nll {upd['mean_nll']:.2f} | gnorm {gn_str}"
+            elif upd.get("non_finite_grad"):
+                line += " | skipped (non-finite grad)"
             if ot_stats:
                 line += f" | W1 {ot_stats['ot_w1']:.3f} dcos {ot_stats['ot_dcos']:+.3f}"
             line += (f" | gen {fmt_min(t_gen)} ({m['tokens_per_second']:,} tok/s) train {fmt_min(t_train)}"
