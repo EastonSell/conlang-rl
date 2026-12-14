@@ -146,9 +146,26 @@ The writeup reports few tasks and seeds, so treat Grad-OT as an experiment: comp
 
 ## Speed
 
-Rough estimates for the 5070 Ti, not measurements: about 3 to 5 minutes per step (most of it sampling), so 12 to 20
-steps an hour. The first steps are slower while vLLM compiles. Scoring 240 puzzles on the 2070 Super takes roughly
-1 to 2 hours per checkpoint, so the scorer skips ahead to the newest checkpoint when training outpaces it.
+Measured on a Kaggle T4 (16 GB, fp16) with Grad-OT, 4 puzzles x 8 answers per step and `--max-new-tokens 3072`:
+
+| part of a step | time |
+|---|---|
+| sampling 32 answers (about 95,000 tokens, 110 to 130 tokens/s) | 12 to 16 min |
+| Grad-OT gradient sketches | about 1 min |
+| policy update | 0.5 to 0.9 min |
+
+Peak memory was 12.2 GB on the training GPU (the trainer itself peaked at 5.1 GB) and 13.0 GB on the scoring GPU.
+Scoring 16 puzzles at 3,072 tokens took 4 to 7 minutes.
+
+A default step samples 128 answers of up to 4,096 tokens, roughly four times the tokens of the step above, so it
+would take about an hour on a T4. The 5070 Ti has about three times the T4's memory bandwidth and native bf16, so
+expect it to be several times faster than that, but it has not been measured; `metrics.jsonl` records the seconds
+of every step. If steps are too slow, lower `--puzzles-per-step`. Scoring 240 puzzles at 7,168 tokens on the
+2070 Super will likely take 2 to 3 hours per checkpoint, which is why the scorer skips ahead to the newest one.
+
+In this test, 78 to 97% of training answers were still thinking at 3,072 tokens, and few groups of 8 had both right
+and wrong answers. An answer that is cut off gets the no-answer reward (-0.5), so the first thing training teaches is
+to finish sooner.
 
 ## Tests
 
