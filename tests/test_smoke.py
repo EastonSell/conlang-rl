@@ -261,3 +261,10 @@ def test_inline_eval(tiny_model, tmp_path, monkeypatch):
     assert (out / "eval" / "step_1.json").exists()
     s1 = json.loads((out / "eval" / "step_1.json").read_text())
     assert s1["accuracy"] == 1.0 and s1["puzzles"] == 2 and s1["inline"] is True
+
+
+def test_no_grad_checkpointing_flag():
+    from conlang_rl.train import parse_args
+
+    assert parse_args(["--out", "x"]).no_grad_checkpointing is False
+    assert parse_args(["--out", "x", "--no-grad-checkpointing"]).no_grad_checkpointing is True

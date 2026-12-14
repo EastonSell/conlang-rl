@@ -65,6 +65,7 @@ def parse_args(argv=None):
     ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
     ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")
     ap.add_argument("--no-vllm-sleep", action="store_true", help="keep vLLM's memory while training (needs a lower --vllm-memory)")
+    ap.add_argument("--no-grad-checkpointing", action="store_true", help="disable activation checkpointing for faster training when VRAM allows")
     ap.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs in vLLM: less memory, slower")
     ap.add_argument("--logit-chunk", type=int, default=512)
     ap.add_argument("--save-every", type=int, default=10)
@@ -243,8 +244,8 @@ def main(argv=None) -> None:
         engine.sleep()  # the trainer loads next, into the memory vLLM gives back
     policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
                     warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
-                    logit_chunk=args.logit_chunk, sketch_layers=args.ot_layers, sketch_modules=args.ot_modules,
-                    temperature=args.temperature)
+                    grad_checkpointing=not args.no_grad_checkpointing, logit_chunk=args.logit_chunk,
+                    sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature)
     if engine is None:
         engine = HFEngine(policy)
     free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep
