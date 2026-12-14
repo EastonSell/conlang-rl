@@ -173,3 +173,15 @@ def test_cuda_tools_for_jit(tmp_path, monkeypatch):
     assert (links / "libcudart.so").resolve() == (site / "nvidia" / "cu13" / "lib" / "libcudart.so.13").resolve()
     assert (links / "libcuda.so").resolve() == driver.resolve()
     rollout.cuda_tools_for_jit()  # a second call reuses the links
+
+
+def test_sketch_with_mask_ignores_masked_tokens(tiny_model):
+    """The sketch with the last tokens masked equals the sketch of the completion without them (attention is causal)."""
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    ids = torch.tensor(pol.chat_ids("hello") + [11, 22, 33, 44, 55])
+    n = len(ids) - 5
+    masked = pol.sketch(ids, n, dim=64, mask=torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0], dtype=torch.float64))
+    short = pol.sketch(ids[:-2], n, dim=64)
+    assert torch.allclose(masked, short, atol=1e-5)

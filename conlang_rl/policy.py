@@ -132,6 +132,8 @@ class Policy:
             w.requires_grad_(True)
         try:
             logp = self.completion_logprobs(ids, n_prompt)
+            if mask is not None:
+                mask = mask.to(device=logp.device, dtype=logp.dtype)  # Sample.train_mask() is made on the CPU
             mean = logp.mean() if mask is None else (logp * mask).sum() / mask.sum().clamp_min(1.0)
             grads = torch.autograd.grad(mean * 256.0, self.sketch_weights)  # scaled so fp16 grads do not underflow
         finally:
