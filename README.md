@@ -156,6 +156,27 @@ MLP).
 The writeup reports few tasks and seeds, so treat Grad-OT as an experiment: compare its benchmark scores against
 `grpo` at the same step counts before trusting it.
 
+## Results so far
+
+**Run 1 made the model worse.** `train --out runs/grpo-1 --steps 120` with the defaults of commit aebb398, scored
+on the benchmark's 240 puzzles (2 samples each, 7,168 tokens) and paired by puzzle against the starting model:
+
+| | accuracy | change (95% CI) | median answer tokens | at the token limit |
+|---|---|---|---|---|
+| start | 0.110 | | 3,333 | 24% |
+| step 40 | 0.090 | -2.1 pts (-4.0 to -0.2) | 1,619 | 7% |
+| step 80 | 0.085 | -2.5 pts (-5.2 to +0.2) | 965 | 1% |
+| step 120 | 0.079 | -3.1 pts (-5.4 to -0.9) | 902 | 0% |
+
+The cause is the reward. Advantages use only the order of rewards within a group of 8, not their size, and a
+wrong answer that finished on its own (0) outranked a forced one (-0.3) and no answer (-0.5). Most groups had no
+right answer, so most of the signal said "finish sooner": within about 60 steps the model stopped needing forced
+answers and its answers shrank to a third, while the share of right answers in training stayed flat. Shorter
+reasoning cost accuracy, most of it on grammar puzzles (0.221 to 0.158).
+
+Run 2 is the same with `--no-answer-reward 0 --forced-penalty 0`, so only right against wrong orders a group.
+Until a run shows a benchmark gain, treat the speed figures below as speed only.
+
 ## Speed
 
 One step at the defaults (16 puzzles x 8 answers, `grpo`) on the 5070 Ti, under WSL2 with about 1.3 GB of its
