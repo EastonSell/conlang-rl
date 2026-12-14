@@ -15,13 +15,14 @@ from collections import defaultdict
 from pathlib import Path
 
 DEFAULT_MODEL = "EastonS/qwen3-1.7b-conlang"
-# DEFAULT_MODEL's accuracy on the benchmark's 240 puzzles (2 samples each, 0.6 / 0.95 / 20, 7,168 tokens), per bucket:
-# the stream's starting pass rates, so the first steps already lean toward puzzles it can sometimes solve.
+# DEFAULT_MODEL's accuracy on the benchmark's 240 puzzles per bucket (complete rescoring on the 5070 Ti: 2 samples each,
+# 0.6 / 0.95 / 20, 7,168 tokens; eval/complete/results.json in the model repo): the stream's starting pass rates, so the
+# first steps already lean toward puzzles it can sometimes solve.
 DEFAULT_MODEL_PASS_RATE = {
-    ("grammar", "latin", "to_english"): 0.417, ("grammar", "latin", "to_language"): 0.283,
-    ("grammar", "hebrew", "to_english"): 0.067, ("grammar", "hebrew", "to_language"): 0.0,
-    ("grammar", "arabic", "to_english"): 0.100, ("grammar", "arabic", "to_language"): 0.067,
-    ("olympiad", "latin", "to_english"): 0.017, ("olympiad", "latin", "to_language"): 0.0,
+    ("grammar", "latin", "to_english"): 0.483, ("grammar", "latin", "to_language"): 0.333,
+    ("grammar", "hebrew", "to_english"): 0.033, ("grammar", "hebrew", "to_language"): 0.0,
+    ("grammar", "arabic", "to_english"): 0.033, ("grammar", "arabic", "to_language"): 0.067,
+    ("olympiad", "latin", "to_english"): 0.0, ("olympiad", "latin", "to_language"): 0.0,
     ("olympiad", "hebrew", "to_english"): 0.0, ("olympiad", "hebrew", "to_language"): 0.0,
     ("olympiad", "arabic", "to_english"): 0.0, ("olympiad", "arabic", "to_language"): 0.0,
 }

@@ -133,4 +133,5 @@ def test_prior_leans_toward_solvable_buckets():
     olympiad = sum(v for b, v in w.items() if b[0] == "olympiad") / sum(w.values())
     assert 0.1 < olympiad < 0.3  # down from about half, and never zero
     s.update(("grammar", "latin", "to_english"), 0.0)
-    assert 0.3 < s.pass_rate[("grammar", "latin", "to_english")] < 0.417  # the prior is averaged with what is seen
+    start = DEFAULT_MODEL_PASS_RATE[("grammar", "latin", "to_english")]
+    assert 0.5 * start < s.pass_rate[("grammar", "latin", "to_english")] < start  # the prior is averaged with what is seen

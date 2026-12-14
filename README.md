@@ -4,7 +4,7 @@ Reinforcement learning on translation puzzles in invented languages, with no fix
 puzzles from the [conlang puzzle generator](https://huggingface.co/datasets/EastonS/conlang-translation-puzzles), and
 the generator's exact checker is the reward. Training starts from
 [EastonS/qwen3-1.7b-conlang](https://huggingface.co/EastonS/qwen3-1.7b-conlang) (Qwen3-1.7B fine-tuned on reasoning
-traces; 10.4% on the benchmark) and trains a new LoRA adapter on top.
+traces; 11.0% on the benchmark) and trains a new LoRA adapter on top.
 
 Two methods, identical except for the reward:
 
@@ -34,7 +34,7 @@ exactly as the Kaggle notebooks graded the fine-tuned models.
 Puzzles are drawn from 12 buckets (grammar or olympiad, Latin, Hebrew or Arabic letters, into the language or into
 English). Each bucket's chance follows how often the model half-solves it, so effort goes where there's something to
 learn, while every bucket keeps a minimum share. With the default starting model, the estimates start from its
-benchmark accuracy per bucket (from 42% for grammar puzzles in Latin letters into English to 0% for most olympiad
+benchmark accuracy per bucket (from 48% for grammar puzzles in Latin letters into English to 0% for every olympiad
 puzzles), so olympiad puzzles start at about a fifth of the draws instead of half; `--no-bucket-prior` starts
 every bucket as unknown.
 
