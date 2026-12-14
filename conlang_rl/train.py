@@ -53,6 +53,10 @@ def parse_args(argv=None):
     ap.add_argument("--kl-coef", type=float, default=0.0, help="k3 KL penalty to the starting model (the writeup used 0.015; costs one more forward pass per answer)")
     ap.add_argument("--advantage", choices=("rank", "grpo"), default="rank", help="rank: the writeup's quantile ranks, best doubled; grpo: (r - mean) / std")
     ap.add_argument("--no-answer-reward", type=float, default=-0.5, help="reward for an answer with no <answer> after its reasoning (cut off or untagged); wrong answers get 0, right ones 1")
+    ap.add_argument("--ppo-epochs", type=int, default=1, help="gradient epochs per rollout batch (>1 enables DAPO/GRPO clipped surrogate)")
+    ap.add_argument("--mini-batches", type=int, default=1, help="optimizer mini-batches per epoch (>1 enables clipped surrogate)")
+    ap.add_argument("--clip-eps-low", type=float, default=0.2, help="lower PPO/DAPO clipping epsilon")
+    ap.add_argument("--clip-eps-high", type=float, default=0.28, help="upper PPO/DAPO clipping epsilon (DAPO clip-higher)")
     ap.add_argument("--ot-lambda", type=float, default=0.25)
     ap.add_argument("--ot-dim", type=int, default=512)
     ap.add_argument("--ot-layers", type=int, default=4, help="top decoder layers whose projection gradients are sketched")
@@ -346,7 +350,14 @@ def main(argv=None) -> None:
             items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
                       r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
             t2 = time.time()
-            upd = policy.update(items, kl_coef=args.kl_coef) if items else {"stepped": False}
+            upd = policy.update(
+                items,
+                kl_coef=args.kl_coef,
+                ppo_epochs=args.ppo_epochs,
+                mini_batches=args.mini_batches,
+                clip_eps_low=args.clip_eps_low,
+                clip_eps_high=args.clip_eps_high,
+            ) if items else {"stepped": False}
             del items
             t_train = time.time() - t2
 
@@ -394,7 +405,7 @@ def main(argv=None) -> None:
                     + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
                     + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
             if upd.get("stepped"):
-                line += f" | pg {upd['pg_loss']:+.4f} | gnorm {upd['grad_norm']:.3f}"
+                line += f" | pg {upd['pg_loss']:+.4f} | H {upd['entropy_est']:.2f} | gnorm {upd['grad_norm']:.3f}"
             if ot_stats:
                 line += f" | W1 {ot_stats['ot_w1']:.3f} dcos {ot_stats['ot_dcos']:+.3f}"
             line += (f" | gen {fmt_min(t_gen)} ({m['tokens_per_second']:,} tok/s) train {fmt_min(t_train)}"

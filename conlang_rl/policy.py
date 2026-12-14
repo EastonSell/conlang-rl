@@ -220,30 +220,7 @@ class Policy:
         del grads
         return (u / u.norm().clamp_min(1e-12)).cpu()
 
-    def update(self, items: list[tuple], kl_coef: float = 0.0, max_grad_norm: float = 1.0) -> dict:
-        """One optimizer step on (ids, n_prompt, advantage[, mask]) items: the policy-gradient loss summed over the
-        completion tokens the model sampled (mask 1) and divided by their total count (DAPO's token-level average),
-        plus an optional k3 KL to the starting model (the adapter switched off)."""
-        items = [(it[0], it[1], it[2], it[3] if len(it) > 3 else None) for it in items]
-        masks = [None if m is None else m.to(ids.device, torch.float32) for ids, _, _, m in items]
-        total = sum(float(m.sum()) if m is not None else len(ids) - n for (ids, n, _, _), m in zip(items, masks))
-        self.opt.zero_grad(set_to_none=True)
-        pg_sum = kl_sum = 0.0
-        for (ids, n_prompt, adv, _), mask in zip(items, masks):
-            logp = self.completion_logprobs(ids, n_prompt)
-            w = logp if mask is None else logp * mask
-            loss = -adv * w.sum() / total
-            pg_sum += float(loss.detach())
-            if kl_coef:
-                with torch.no_grad(), self.model.disable_adapter():
-                    ref = self.completion_logprobs(ids, n_prompt)
-                d = ref - logp
-                k3 = d.exp() - d - 1
-                kl = (k3 if mask is None else k3 * mask).sum() / total
-                kl_sum += float(kl.detach())
-                loss = loss + kl_coef * kl
-            (self.scaler.scale(loss) if self.scaler else loss).backward()
-            del logp, w, loss
+    def _step_optimizer(self, max_grad_norm: float) -> tuple[float, bool]:
         if self.scaler:
             self.scaler.unscale_(self.opt)
         grad_norm = float(torch.nn.utils.clip_grad_norm_(self.params, max_grad_norm))
@@ -257,9 +234,106 @@ class Policy:
             self.opt.step()
         else:
             stepped = False
-        self.sched.step()
         self.opt.zero_grad(set_to_none=True)
-        return {"pg_loss": pg_sum, "kl": kl_sum, "grad_norm": grad_norm, "stepped": stepped, "lr": self.sched.get_last_lr()[0]}
+        return grad_norm, stepped
+
+    def update(self, items: list[tuple], kl_coef: float = 0.0, max_grad_norm: float = 1.0,
+               ppo_epochs: int = 1, mini_batches: int = 1,
+               clip_eps_low: float = 0.2, clip_eps_high: float = 0.28) -> dict:
+        """One RL update on (ids, n_prompt, advantage[, mask]) items: DAPO token-level policy gradient (with
+        asymmetric PPO/DAPO clipping when ppo_epochs > 1 or mini_batches > 1), plus optional k3 KL to the base model."""
+        norm_items: list[tuple[torch.Tensor, int, float, torch.Tensor | None, float]] = []
+        for it in items:
+            ids, n_prompt, adv = it[0], it[1], float(it[2])
+            mask = it[3].to(ids.device, torch.float32) if len(it) > 3 and it[3] is not None else None
+            active = float(mask.sum()) if mask is not None else float(len(ids) - n_prompt)
+            if active > 0:
+                norm_items.append((ids, n_prompt, adv, mask, active))
+        if not norm_items:
+            return {"stepped": False}
+
+        ppo_epochs = max(1, int(ppo_epochs))
+        n_mb = max(1, min(int(mini_batches), len(norm_items)))
+        use_clip = (ppo_epochs > 1 or n_mb > 1)
+
+        old_logps: list[torch.Tensor] | None = None
+        ref_logps: list[torch.Tensor] | None = None
+        if use_clip:
+            with torch.no_grad():
+                old_logps = [self.completion_logprobs(ids, n_prompt).detach() for ids, n_prompt, _, _, _ in norm_items]
+                if kl_coef:
+                    with self.model.disable_adapter():
+                        ref_logps = [self.completion_logprobs(ids, n_prompt).detach() for ids, n_prompt, _, _, _ in norm_items]
+
+        mb_size = (len(norm_items) + n_mb - 1) // n_mb
+        pg_sum = kl_sum = ent_sum = approx_kl_sum = 0.0
+        clip_num = tok_total = 0.0
+        grad_norms: list[float] = []
+        any_stepped = False
+
+        self.opt.zero_grad(set_to_none=True)
+        for _ in range(ppo_epochs):
+            for start in range(0, len(norm_items), mb_size):
+                mb_idx = range(start, min(start + mb_size, len(norm_items)))
+                mb_tokens = max(1.0, sum(norm_items[i][4] for i in mb_idx))
+                for idx in mb_idx:
+                    ids, n_prompt, adv, mask, active = norm_items[idx]
+                    logp = self.completion_logprobs(ids, n_prompt)
+                    with torch.no_grad():
+                        ent_tok = -logp.detach()
+                        ent_sum += float((ent_tok * mask).sum() if mask is not None else ent_tok.sum())
+                        tok_total += active
+                    if use_clip:
+                        old = old_logps[idx]
+                        log_ratio = (logp - old).clamp(-20.0, 20.0)
+                        ratio = log_ratio.exp()
+                        surr1 = ratio * adv
+                        surr2 = ratio.clamp(1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv
+                        tok_loss = -torch.minimum(surr1, surr2)
+                        with torch.no_grad():
+                            if adv > 0:
+                                clipped = (ratio > 1.0 + clip_eps_high).float()
+                            elif adv < 0:
+                                clipped = (ratio < 1.0 - clip_eps_low).float()
+                            else:
+                                clipped = torch.zeros_like(ratio)
+                            clip_num += float((clipped * mask).sum() if mask is not None else clipped.sum())
+                            akl = 0.5 * (logp.detach() - old).pow(2)
+                            approx_kl_sum += float((akl * mask).sum() if mask is not None else akl.sum())
+                    else:
+                        tok_loss = -adv * logp
+                    loss = ((tok_loss * mask).sum() if mask is not None else tok_loss.sum()) / mb_tokens
+                    pg_sum += float(loss.detach())
+                    if kl_coef:
+                        if ref_logps is not None:
+                            ref = ref_logps[idx]
+                        else:
+                            with torch.no_grad(), self.model.disable_adapter():
+                                ref = self.completion_logprobs(ids, n_prompt)
+                        d = (ref - logp).clamp(-20.0, 20.0) if use_clip else (ref - logp)
+                        k3 = d.exp() - d - 1
+                        kl = (k3 if mask is None else k3 * mask).sum() / mb_tokens
+                        kl_sum += float(kl.detach())
+                        loss = loss + kl_coef * kl
+                    (self.scaler.scale(loss) if self.scaler else loss).backward()
+                    del logp, loss
+                gn, stepped = self._step_optimizer(max_grad_norm)
+                grad_norms.append(gn)
+                any_stepped = any_stepped or stepped
+
+        self.sched.step()
+        out = {
+            "pg_loss": pg_sum / ppo_epochs,
+            "kl": kl_sum / ppo_epochs,
+            "grad_norm": sum(grad_norms) / max(1, len(grad_norms)),
+            "stepped": any_stepped,
+            "lr": self.sched.get_last_lr()[0],
+            "entropy_est": round(ent_sum / max(1.0, tok_total), 4),
+        }
+        if use_clip:
+            out["clip_frac"] = round(clip_num / max(1.0, tok_total), 4)
+            out["approx_kl"] = round(approx_kl_sum / max(1.0, tok_total), 6)
+        return out
 
     def save_adapter(self, path) -> None:
         self.model.save_pretrained(str(path))

@@ -326,3 +326,20 @@ def test_no_thinking_and_template_fallback(tiny_model):
     gpt_like = SimpleNamespace(transformer=SimpleNamespace(h=["l0", "l1"]), lm_head="head")
     dec, layers, head = _find_decoder_and_layers(gpt_like)
     assert dec is gpt_like.transformer and layers == ["l0", "l1"] and head == "head"
+
+
+def test_clipped_multi_epoch_update(tiny_model):
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, lr=5e-3, warmup_steps=1, sketch_layers=2)
+    ids1 = torch.tensor(pol.chat_ids("hello") + [11, 22, 33, 44])
+    ids2 = torch.tensor(pol.chat_ids("world") + [15, 25, 35, 45])
+    n1, n2 = len(ids1) - 4, len(ids2) - 4
+    with torch.no_grad():
+        before = pol.completion_logprobs(ids1, n1).sum().item()
+    stats = pol.update([(ids1, n1, 1.0), (ids2, n2, -0.5)], kl_coef=0.01, ppo_epochs=2, mini_batches=2)
+    with torch.no_grad():
+        after = pol.completion_logprobs(ids1, n1).sum().item()
+    assert stats["stepped"]
+    assert {"clip_frac", "approx_kl", "entropy_est"} <= set(stats)
+    assert after > before
