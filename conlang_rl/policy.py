@@ -195,13 +195,6 @@ class Policy:
             p.requires_grad_(False)
         for w in self.sketch_weights:
             w.requires_grad_(True)
-        dec_gc = getattr(self.decoder, "gradient_checkpointing", None)
-        layer_gcs = [getattr(layer, "gradient_checkpointing", None) for layer in self._layers]
-        if dec_gc is not None:
-            self.decoder.gradient_checkpointing = False
-        for layer, g in zip(self._layers, layer_gcs):
-            if g is not None:
-                layer.gradient_checkpointing = False
         try:
             logp = self.completion_logprobs(ids, n_prompt)
             if mask is None:
@@ -211,11 +204,6 @@ class Policy:
                 mean = (logp * m).sum() / m.sum().clamp_min(1.0)
             grads = torch.autograd.grad(mean * 256.0, self.sketch_weights)  # scaled so fp16 grads do not underflow
         finally:
-            if dec_gc is not None:
-                self.decoder.gradient_checkpointing = dec_gc
-            for layer, g in zip(self._layers, layer_gcs):
-                if g is not None:
-                    layer.gradient_checkpointing = g
             for w in self.sketch_weights:
                 w.requires_grad_(False)
             for p, f in zip(self.params, flags):
