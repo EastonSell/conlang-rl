@@ -11,8 +11,10 @@ SKETCH_MODULES = {"attn": ("q_proj", "k_proj", "v_proj", "o_proj"), "all": LORA_
 
 
 def _chunk_logprobs(hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
-    logits = torch.nn.functional.linear(hidden, weight).float() / temperature
-    return logits.log_softmax(-1).gather(-1, targets[:, None]).squeeze(-1)
+    logits = torch.nn.functional.linear(hidden, weight).float()
+    if temperature != 1.0:
+        logits = logits / temperature
+    return -torch.nn.functional.cross_entropy(logits, targets, reduction="none")
 
 
 def _fused_attention_works(device: torch.device, dtype: torch.dtype) -> bool:
@@ -73,7 +75,14 @@ class Policy:
         self.frozen = [p for p in self.model.parameters() if not p.requires_grad]
         self._host: list[torch.Tensor] | None = None  # CPU copies of the frozen weights, made at the first offload
         self.offloaded = False
-        self.opt = torch.optim.AdamW(self.params, lr=lr, betas=(0.9, 0.99), weight_decay=0.0)
+        opt_kw = {"lr": lr, "betas": (0.9, 0.99), "weight_decay": 0.0}
+        if self.device.type == "cuda":
+            try:
+                self.opt = torch.optim.AdamW(self.params, fused=True, **opt_kw)
+            except (TypeError, RuntimeError):
+                self.opt = torch.optim.AdamW(self.params, **opt_kw)
+        else:
+            self.opt = torch.optim.AdamW(self.params, **opt_kw)
         self.sched = torch.optim.lr_scheduler.LambdaLR(self.opt, lambda s: min(1.0, (s + 1) / max(1, warmup_steps)))
         self.scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
 
@@ -130,11 +139,27 @@ class Policy:
             p.requires_grad_(False)
         for w in self.sketch_weights:
             w.requires_grad_(True)
+        dec_gc = getattr(self.decoder, "gradient_checkpointing", None)
+        layer_gcs = [getattr(layer, "gradient_checkpointing", None) for layer in self.decoder.layers]
+        if dec_gc is not None:
+            self.decoder.gradient_checkpointing = False
+        for layer, g in zip(self.decoder.layers, layer_gcs):
+            if g is not None:
+                layer.gradient_checkpointing = False
         try:
             logp = self.completion_logprobs(ids, n_prompt)
-            mean = logp.mean() if mask is None else (logp * mask).sum() / mask.sum().clamp_min(1.0)
+            if mask is None:
+                mean = logp.mean()
+            else:
+                m = mask.to(device=logp.device, dtype=logp.dtype)
+                mean = (logp * m).sum() / m.sum().clamp_min(1.0)
             grads = torch.autograd.grad(mean * 256.0, self.sketch_weights)  # scaled so fp16 grads do not underflow
         finally:
+            if dec_gc is not None:
+                self.decoder.gradient_checkpointing = dec_gc
+            for layer, g in zip(self.decoder.layers, layer_gcs):
+                if g is not None:
+                    layer.gradient_checkpointing = g
             for w in self.sketch_weights:
                 w.requires_grad_(False)
             for p, f in zip(self.params, flags):

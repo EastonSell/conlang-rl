@@ -200,3 +200,43 @@ def test_atomic_checkpoint_and_graceful_stop(tiny_model, tmp_path, monkeypatch):
     assert (out / "checkpoints" / "step_1" / "state.json").exists()
     assert not list((out / "checkpoints").glob(".tmp_step_*"))
     assert signal.getsignal(signal.SIGINT) is prev
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.6])
+def test_chunk_logprobs_matches_log_softmax_gather(temperature):
+    from conlang_rl.policy import _chunk_logprobs
+
+    torch.manual_seed(0)
+    h1 = torch.randn(7, 16, requires_grad=True)
+    w1 = torch.randn(50, 16, requires_grad=True)
+    h2 = h1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+    targets = torch.randint(0, 50, (7,))
+
+    got = _chunk_logprobs(h1, w1, targets, temperature=temperature)
+    logits = torch.nn.functional.linear(h2, w2).float() / temperature
+    want = logits.log_softmax(-1).gather(-1, targets[:, None]).squeeze(-1)
+    assert torch.allclose(got, want, atol=1e-5)
+
+    got.sum().backward()
+    want.sum().backward()
+    assert torch.allclose(h1.grad, h2.grad, atol=1e-4)
+    assert torch.allclose(w1.grad, w2.grad, atol=1e-4)
+
+
+def test_sketch_without_checkpointing_matches_baseline(tiny_model):
+    from conlang_rl.policy import Policy
+
+    pol_gc = Policy(str(tiny_model), "cpu", torch.float32, grad_checkpointing=True, sketch_layers=2)
+    pol_nogc = Policy(str(tiny_model), "cpu", torch.float32, grad_checkpointing=False, sketch_layers=2)
+    ids = torch.tensor(pol_gc.chat_ids("hello") + [11, 22, 33, 44, 55, 66])
+    n = len(ids) - 6
+    u_gc = pol_gc.sketch(ids, n, dim=64, seed=3)
+    u_nogc = pol_nogc.sketch(ids, n, dim=64, seed=3)
+    assert float(u_gc @ u_nogc) > 0.9999
+    assert pol_gc.decoder.gradient_checkpointing is True
+
+    mask = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    u_masked = pol_gc.sketch(ids, n, dim=64, seed=7, mask=mask)
+    u_short = pol_gc.sketch(ids[:-3], n, dim=64, seed=7)
+    assert float(u_masked @ u_short) > 0.9999
