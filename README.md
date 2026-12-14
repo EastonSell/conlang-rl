@@ -8,9 +8,10 @@ traces; 11.0% on the benchmark) and trains a new LoRA adapter on top.
 
 Two methods, identical except for the reward:
 
-- `grpo`: a correct answer earns 1, a wrong one 0, and no answer (no `<answer>` tag) -0.5. An answer still reasoning
-  when its 3,072-token budget runs out is told it is out of time and writes a short reply, which is graded like any
-  other but earns 0.3 less (0.7 right, -0.3 wrong), so finishing within the budget pays.
+- `grpo`: a correct answer earns 1 and anything else 0, so only puzzles with both right and wrong answers among
+  their 8 teach anything. An answer still reasoning when its 3,072-token budget runs out is told it is out of time
+  and writes a short reply, which is graded like any other. (Penalties for no answer and for a forced answer are
+  available, `--no-answer-reward` and `--forced-penalty`, but run 1 below shows what they did.)
 - `grad-ot`: the same, plus the Grad-OT bonus from
   [Training Algorithmic Creativity with Policy-Gradient Optimal Transport](https://gradient-compass-lab.lovable.app/)
   (see [How Grad-OT is used here](#how-grad-ot-is-used-here)).
@@ -127,7 +128,7 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 | `--max-new-tokens` | 3072 | the reasoning budget; the benchmark allows 7,168. 3,072 made steps 23% faster than 4,096 with as many informative groups |
 | `--no-stop-loops` | off | by default an answer that repeats a 1- to 64-token pattern 6 times in a row is stopped and forced to answer, like one that runs out of budget |
 | `--answer-tokens` | 384 | room for the forced reply when the budget runs out; 0 turns forcing off (such answers then count as no answer) |
-| `--forced-penalty` | 0.3 | subtracted from a forced answer's reward |
+| `--forced-penalty`, `--no-answer-reward` | 0, 0 | penalties for a forced answer and for no answer; run 1 shows what -0.5 and 0.3 did |
 | `--lr` | 1e-5 | LoRA rank 32, alpha 64 |
 | `--temperature`, `--top-p`, `--top-k` | 0.6, 0.95, 20 | the benchmark's sampling settings; at 1.0 / 1.0 / none the model was right on 0.8% of answers instead of about 10%, so few groups had anything to teach. The trainer's log-probabilities use the same temperature |
 | `--advantage` | `rank` | `rank`: the Grad-OT writeup's quantile ranks; `grpo`: (reward - mean) / std |
@@ -149,7 +150,7 @@ The pairs give a direction from routine toward creative. Each correct answer get
 correct answers within their group, as in the writeup.
 
 Differences from the writeup: "creative" means correct here, where the writeup meant beating a starter program's score;
-wrong answers get 0 and unanswered ones -0.5, where the writeup gave every routine attempt 0; there is no White Circle
+wrong and unanswered ones get 0, as every routine attempt did in the writeup; there is no White Circle
 taste multiplier; and Qwen3 has no Mamba in/out projections, so only q/k/v/o are sketched (`--ot-modules all` adds the
 MLP).
 
@@ -174,8 +175,17 @@ right answer, so most of the signal said "finish sooner": within about 60 steps 
 answers and its answers shrank to a third, while the share of right answers in training stayed flat. Shorter
 reasoning cost accuracy, most of it on grammar puzzles (0.221 to 0.158).
 
-Run 2 is the same with `--no-answer-reward 0 --forced-penalty 0`, so only right against wrong orders a group.
-Until a run shows a benchmark gain, treat the speed figures below as speed only.
+**Without the penalties the collapse is gone, but there is no clear gain yet.** Same scoring, from the same start
+(0.110):
+
+| run | change from run 1 | step 40 | step 80 |
+|---|---|---|---|
+| run 2 | `--no-answer-reward 0 --forced-penalty 0` (now the default) | 0.123 | 0.121 (+1.0 pts, 95% CI -1.6 to +3.7) |
+| run 3 | run 2 plus `--partial-credit 0.5 --shaping-weight 1.5 --shaping-advantage centered` | 0.115 | 0.108 |
+
+Run 2 kept its answer length. Run 3's partial credit made 15 of 16 groups informative instead of 5 or 6, but exact
+answers did not improve. No run has solved an olympiad puzzle on the benchmark (0 of 240). Run 2 is being continued
+to 240 steps. Until a run shows a gain outside its confidence interval, treat the speed figures below as speed only.
 
 ## Speed
 
