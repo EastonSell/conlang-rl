@@ -67,7 +67,7 @@ def parse_args(argv=None):
     ap.add_argument("--first-seed", type=int, default=10**9, help="generator seed of the first puzzle")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--engine", choices=("vllm", "hf"), default="vllm")
-    ap.add_argument("--hf-batch-size", type=int, default=16, help="batch size for --engine hf generation")
+    ap.add_argument("--hf-batch-size", type=int, default=8, help="batch size for --engine hf generation")
     ap.add_argument("--gpu", default="largest", help="largest, smallest, or an nvidia-smi index")
     ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
     ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")

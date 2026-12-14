@@ -80,7 +80,10 @@ def main() -> None:
 
         print(f"vLLM {vllm.__version__}")
     except Exception as e:  # noqa: BLE001
-        print(f"vLLM unavailable ({e}); use --engine hf or run inside WSL2 Ubuntu.")
+        if sys.platform == "win32":
+            print(f"vLLM unavailable on Windows ({e}); use --engine hf or run inside WSL2 Ubuntu.")
+        else:
+            sys.exit(f"vLLM failed to import: {e}")
 
     print("\nRecommended local setup:")
     best = max(gpu_info, key=lambda g: g[2])

@@ -219,7 +219,7 @@ class HFEngine(Engine):
 
     frees_trainer_memory = False
 
-    def __init__(self, policy, batch_size: int = 16):
+    def __init__(self, policy, batch_size: int = 8):
         self.policy = policy
         self.batch_size = max(1, int(batch_size))
 

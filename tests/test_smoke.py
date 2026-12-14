@@ -364,6 +364,7 @@ def test_no_grad_checkpointing_flag():
 
     assert parse_args(["--out", "x"]).no_grad_checkpointing is False
     assert parse_args(["--out", "x", "--no-grad-checkpointing"]).no_grad_checkpointing is True
+    assert parse_args(["--out", "x"]).hf_batch_size == 8
 
 
 def test_hf_engine_eos_guards_unk_and_list_eos():
