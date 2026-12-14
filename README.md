@@ -34,7 +34,7 @@ exactly as the Kaggle notebooks graded the fine-tuned models.
 Puzzles are drawn from 12 buckets (grammar or olympiad, Latin, Hebrew or Arabic letters, into the language or into
 English). Each bucket's chance follows how often the model half-solves it, so effort goes where there's something to
 learn, while every bucket keeps a minimum share. With the default starting model, the estimates start from its
-benchmark accuracy per bucket (from 48% for grammar puzzles in Latin letters into English to 0% for every olympiad
+benchmark accuracy per bucket (from 48% for grammar puzzles in Latin letters into English to 0% for all olympiad
 puzzles), so olympiad puzzles start at about a fifth of the draws instead of half; `--no-bucket-prior` starts
 every bucket as unknown.
 
