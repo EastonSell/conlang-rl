@@ -61,7 +61,7 @@ def parse_args(argv=None):
     ap.add_argument("--engine", choices=("vllm", "hf"), default="vllm")
     ap.add_argument("--gpu", default="largest", help="largest, smallest, or an nvidia-smi index")
     ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
-    ap.add_argument("--kv-cache-dtype", default="auto", help="vLLM's KV cache type: auto (the model's) or fp8, which fits about twice as many answers at once on GPUs that support it")
+    ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")
     ap.add_argument("--no-vllm-sleep", action="store_true", help="keep vLLM's memory while training (needs a lower --vllm-memory)")
     ap.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs in vLLM: less memory, slower")
     ap.add_argument("--logit-chunk", type=int, default=512)
@@ -141,9 +141,15 @@ def main(argv=None) -> None:
         sleep = not args.no_vllm_sleep
         mem = args.vllm_memory or (vllm_memory_share() if sleep else 0.40)
         print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
-        engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
-                            seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=args.kv_cache_dtype,
-                            stop_loops=not args.no_stop_loops)
+        kv = args.kv_cache_dtype or ("fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "auto")
+        try:
+            engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
+                                seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=kv,
+                                stop_loops=not args.no_stop_loops)
+        except Exception:
+            if kv.startswith("fp8"):
+                print("vLLM failed to start with the fp8 KV cache; run again with --kv-cache-dtype auto", flush=True)
+            raise
         engine.sleep()  # the trainer loads next, into the memory vLLM gives back
     policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
                     warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
