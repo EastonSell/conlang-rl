@@ -55,6 +55,7 @@ def parse_args(argv=None):
     ap.add_argument("--kl-coef", type=float, default=0.0, help="k3 KL penalty to the starting model (the writeup used 0.015; costs one more forward pass per answer)")
     ap.add_argument("--advantage", choices=("rank", "grpo"), default="rank", help="rank: the writeup's quantile ranks, best doubled; grpo: (r - mean) / std")
     ap.add_argument("--no-answer-reward", type=float, default=-0.5, help="reward for an answer with no <answer> after its reasoning (cut off or untagged); wrong answers get 0, right ones 1")
+    ap.add_argument("--shaping-weight", type=float, default=None, help="opt-in weight w for split advantages A = A_correct + w * A_shape within equal-correctness answers (unset: single ranking on total reward)")
     ap.add_argument("--ppo-epochs", type=int, default=1, help="gradient epochs per rollout batch (>1 enables DAPO/GRPO clipped surrogate)")
     ap.add_argument("--mini-batches", type=int, default=1, help="optimizer mini-batches per epoch (>1 enables clipped surrogate)")
     ap.add_argument("--clip-eps-low", type=float, default=0.2, help="lower PPO/DAPO clipping epsilon")
@@ -100,6 +101,13 @@ def reward_of(g, no_answer_reward: float, forced: bool = False, forced_penalty: 
     if not g.answered:
         return no_answer_reward
     return (1.0 if g.correct else 0.0) - (forced_penalty if forced else 0.0)
+
+
+def reward_parts(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0) -> tuple[float, float]:
+    """Split reward into (correctness, shaping) so shaping can be weighted separately via --shaping-weight."""
+    if not g.answered:
+        return 0.0, no_answer_reward
+    return (1.0 if g.correct else 0.0), (-forced_penalty if forced else 0.0)
 
 
 def vllm_memory_share(reserve_gib: float = 1.5) -> float:
@@ -310,7 +318,7 @@ def _run_main(args, out: Path) -> None:
 
     import torch
 
-    from .advantages import advantages
+    from .advantages import advantages, split_advantages
     from .grad_ot import scores as ot_scores
     from .policy import Policy
     from .puzzles import PuzzleStream, bucket_name
@@ -450,8 +458,10 @@ def _run_main(args, out: Path) -> None:
             for gi, (p, samples) in enumerate(zip(puzzles, groups)):
                 for s in samples:
                     g = grade_sample(s.text, p["answers"])
+                    r_correct, r_shape = reward_parts(g, args.no_answer_reward, s.forced, args.forced_penalty)
                     rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g,
-                                 "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty)})
+                                 "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty),
+                                 "r_correct": r_correct, "r_shape": r_shape})
             by_bucket = defaultdict(list)
             for gi, p in enumerate(puzzles):
                 by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
@@ -470,13 +480,24 @@ def _run_main(args, out: Path) -> None:
                     bonus = [args.ot_lambda * min(1.0, max(-0.5, si)) if c else 0.0 for si, c in zip(s, creative)]
                     for r, b, si in zip(rows, bonus, s):
                         r["reward"] += b
+                        r["r_correct"] += b
                         r["ot_score"] = si
                     ot_stats["ot_bonus_mean"] = round(statistics.fmean(b for b, c in zip(bonus, creative) if c), 4)
             t_sketch = time.time() - t1
 
             for gi in range(len(puzzles)):
                 members = [r for r in rows if r["group"] == gi]
-                for r, a in zip(members, advantages([r["reward"] for r in members], args.advantage)):
+                if args.shaping_weight is None:
+                    advs = advantages([r["reward"] for r in members], args.advantage)
+                else:
+                    advs = split_advantages(
+                        [r["r_correct"] for r in members],
+                        [r["r_shape"] for r in members],
+                        [r["grade"].correct for r in members],
+                        args.advantage,
+                        args.shaping_weight,
+                    )
+                for r, a in zip(members, advs):
                     r["adv"] = a
             items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
                       r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
@@ -509,6 +530,10 @@ def _run_main(args, out: Path) -> None:
             lengths = [len(r["sample"].completion_ids) for r in rows]
             forced = [r for r in rows if r["sample"].forced]
             informative = sum(1 for gi in range(len(puzzles)) if any(r["adv"] != 0.0 for r in rows if r["group"] == gi))
+            correct_mixed = sum(
+                1 for gi in range(len(puzzles))
+                if 0 < sum(r["grade"].correct for r in rows if r["group"] == gi) < sum(1 for r in rows if r["group"] == gi)
+            )
             m = {
                 "step": step,
                 "pass_rate": round(sum(r["grade"].correct for r in rows) / n, 4),
@@ -519,6 +544,7 @@ def _run_main(args, out: Path) -> None:
                 "forced_correct": round(sum(r["grade"].correct for r in forced) / len(forced), 4) if forced else None,
                 "mean_tokens": round(statistics.fmean(lengths)),
                 "informative_groups": informative,
+                "correct_mixed_groups": correct_mixed,
                 "groups": len(puzzles),
                 "by_bucket": {bucket_name(b): round(statistics.fmean(v), 3) for b, v in sorted(by_bucket.items())},
                 "bucket_pass_ema": {bucket_name(b): (None if p is None else round(p, 3)) for b, p in stream.pass_rate.items()},
@@ -534,7 +560,7 @@ def _run_main(args, out: Path) -> None:
             line = (f"step {step} | pass {m['pass_rate']:.3f} | answered {m['answered']:.2f} | cut off {m['cut_off']:.2f} | "
                     + (f"looped {m['looped']:.2f} | " if m["looped"] else "")
                     + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
-                    + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
+                    + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)} (correct-mixed {correct_mixed})")
             if upd.get("stepped"):
                 line += f" | pg {upd['pg_loss']:+.4f} | nll {upd['mean_nll']:.2f} | gnorm {upd['grad_norm']:.3f}"
             if ot_stats:

@@ -490,3 +490,27 @@ def test_clipped_multi_epoch_update(tiny_model):
     nll_masked = pol0.update([(ids, n, 1.0, torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0]))])["mean_nll"]
     nll_short = pol0.update([(ids[:-3], n, 1.0)])["mean_nll"]
     assert abs(nll_masked - nll_short) < 1e-4
+
+
+def test_shaping_weight_and_correct_mixed_groups(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+
+    assert train.parse_args(["--out", "x"]).shaping_weight is None
+
+    rng = random.Random(1)
+
+    def fake_grade(text, answers):
+        c = rng.random() < 0.4
+        return Grade(correct=c, answered=c or rng.random() < 0.5, closed=True, predicted="x")
+
+    monkeypatch.setattr(train, "grade_sample", fake_grade)
+    out = tmp_path / "sw_run"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "3", "--group-size", "4", "--max-new-tokens", "6",
+                "--answer-tokens", "4", "--shaping-weight", "0.1", "--ot-layers", "2"])
+    metrics = [json.loads(l) for l in open(out / "metrics.jsonl", encoding="utf-8")]
+    assert len(metrics) == 1
+    m = metrics[0]
+    assert "correct_mixed_groups" in m
+    assert 0 <= m["correct_mixed_groups"] <= m["informative_groups"] <= m["groups"]

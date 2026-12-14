@@ -38,3 +38,24 @@ def advantages(rewards: list[float], kind: str) -> list[float]:
     if kind == "grpo":
         return grpo_advantages(rewards)
     raise ValueError(f"unknown advantage kind {kind!r}")
+
+
+def split_advantages(correct_rewards: list[float], shaping_rewards: list[float], correct: list[bool],
+                     kind: str, shaping_weight: float | None) -> list[float]:
+    """Compute correctness advantages and (within equal-correctness strata) shaping advantages: A = A_correct + w * A_shape.
+
+    When shaping_weight is None, returns a single ranking on the total reward (correct + shaping).
+    """
+    if shaping_weight is None:
+        return advantages([c + s for c, s in zip(correct_rewards, shaping_rewards)], kind)
+    a_correct = advantages(correct_rewards, kind)
+    if shaping_weight == 0.0:
+        return a_correct
+    a_shape = [0.0] * len(correct_rewards)
+    for flag in (True, False):
+        idxs = [i for i, c in enumerate(correct) if bool(c) is flag]
+        if len(idxs) >= 2:
+            sub = advantages([shaping_rewards[i] for i in idxs], kind)
+            for i, val in zip(idxs, sub):
+                a_shape[i] = val
+    return [ac + shaping_weight * ash for ac, ash in zip(a_correct, a_shape)]

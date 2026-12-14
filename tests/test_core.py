@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from conlang_rl import conlang_gen as gen
-from conlang_rl.advantages import grpo_advantages, rank_advantages
+from conlang_rl.advantages import advantages, grpo_advantages, rank_advantages, split_advantages
 from conlang_rl.grad_ot import countsketch, ot_direction, scores
 from conlang_rl.grading import final_response, grade
 from conlang_rl.puzzles import BUCKETS, PuzzleStream
@@ -142,6 +142,61 @@ def test_stratified_benchmark_sample():
     assert sum(1 for p in sub if p["script"] == "latin") == 32
     assert sum(1 for p in sub if p["script"] == "hebrew") == 16
     assert sum(1 for p in sub if p["script"] == "arabic") == 16
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_unset_matches_default(kind):
+    import random
+
+    rng = random.Random(42)
+    for _ in range(20):
+        corr = [rng.random() < 0.3 for _ in range(8)]
+        rc = [1.0 + (rng.uniform(0.0, 0.25) if c else 0.0) if c else 0.0 for c in corr]
+        rs = [rng.choice([0.0, -0.3, -0.5]) for _ in range(8)]
+        got = split_advantages(rc, rs, corr, kind, None)
+        want = advantages([c + s for c, s in zip(rc, rs)], kind)
+        assert got == pytest.approx(want)
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_zero_matches_correctness_only(kind):
+    corr = [True, True, False, False, False, False, False, False]
+    rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    rs = [0.0, -0.3, 0.0, 0.0, -0.3, -0.3, -0.5, -0.5]
+    assert split_advantages(rc, rs, corr, kind, 0.0) == pytest.approx(advantages(rc, kind))
+    assert split_advantages([0.0] * 8, rs, [False] * 8, kind, 0.0) == [0.0] * 8
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_all_wrong_scales_linearly_with_weight(kind):
+    rs = [0.0, 0.0, -0.3, -0.3, -0.3, -0.5, -0.5, -0.5]
+    base = advantages(rs, kind)
+    for w in (0.0, 0.1, 0.5, 1.0):
+        got = split_advantages([0.0] * 8, rs, [False] * 8, kind, w)
+        assert got == pytest.approx([w * a for a in base])
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_shapes_within_equal_correctness(kind):
+    from conlang_rl.grading import Grade
+    from conlang_rl.train import reward_of, reward_parts
+
+    outcomes = [
+        (Grade(True, True, True, "a"), False),
+        (Grade(True, True, True, "a"), True),
+        (Grade(False, True, True, "b"), False),
+        (Grade(False, True, True, "b"), True),
+        (Grade(False, False, False, None), True),
+    ]
+    for g, forced in outcomes:
+        rc, rs = reward_parts(g, -0.5, forced=forced, forced_penalty=0.3)
+        assert rc + rs == pytest.approx(reward_of(g, -0.5, forced=forced, forced_penalty=0.3))
+
+    corr = [True, True, False, False, False, False, False, False]
+    rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    rs = [0.0, -0.3, 0.0, 0.0, -0.3, -0.3, -0.5, -0.5]
+    adv = split_advantages(rc, rs, corr, kind, 0.1)
+    assert adv[0] > adv[1] > adv[2] == adv[3] > adv[4] == adv[5] > adv[6] == adv[7]
 
 
 def test_prior_leans_toward_solvable_buckets():
