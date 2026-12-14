@@ -173,3 +173,30 @@ def test_cuda_tools_for_jit(tmp_path, monkeypatch):
     assert (links / "libcudart.so").resolve() == (site / "nvidia" / "cu13" / "lib" / "libcudart.so.13").resolve()
     assert (links / "libcuda.so").resolve() == driver.resolve()
     rollout.cuda_tools_for_jit()  # a second call reuses the links
+
+
+def test_atomic_checkpoint_and_graceful_stop(tiny_model, tmp_path, monkeypatch):
+    import os
+    import signal
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+
+    out = tmp_path / "stop_run"
+    sent = {"sig": False}
+    prev = signal.getsignal(signal.SIGINT)
+
+    def fake_grade(text, answers):
+        if not sent["sig"]:
+            sent["sig"] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return Grade(correct=True, answered=True, closed=True, predicted="x")
+
+    monkeypatch.setattr(train, "grade_sample", fake_grade)
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+    metrics = [json.loads(l) for l in open(out / "metrics.jsonl")]
+    assert [m["step"] for m in metrics] == [1]
+    assert (out / "checkpoints" / "step_1" / "state.json").exists()
+    assert not list((out / "checkpoints").glob(".tmp_step_*"))
+    assert signal.getsignal(signal.SIGINT) is prev

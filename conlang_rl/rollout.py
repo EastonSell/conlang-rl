@@ -95,6 +95,9 @@ def cuda_tools_for_jit() -> dict:
 
 
 class Engine:
+    def close(self) -> None:
+        pass
+
     def _sample(self, prompts: list[list[int]], n: int, temperature: float, top_p: float, max_tokens: int,
                 top_k: int = 0) -> list[list[tuple[list[int], str, str]]]:
         """(completion ids, text, finish reason) for n samples of each prompt."""
@@ -168,6 +171,14 @@ class VLLMEngine(Engine):
         if self.asleep:
             self.llm.wake_up()
             self.asleep = False
+
+    def close(self) -> None:
+        if hasattr(self, "llm"):
+            del self.llm
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def _sample(self, prompts, n, temperature, top_p, max_tokens, top_k=0):
         from vllm import SamplingParams

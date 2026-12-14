@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import signal
 import statistics
 import sys
 import time
@@ -104,6 +105,27 @@ def fmt_min(seconds: float) -> str:
     return f"{seconds / 60:.1f}m"
 
 
+def save_checkpoint(out: Path, step: int, policy, stream, keep_checkpoints: int) -> Path:
+    import torch
+
+    ckpts_dir = out / "checkpoints"
+    ck_tmp = ckpts_dir / f".tmp_step_{step}"
+    ck = ckpts_dir / f"step_{step}"
+    shutil.rmtree(ck_tmp, ignore_errors=True)
+    ck_tmp.mkdir(parents=True, exist_ok=True)
+    policy.save_adapter(ck_tmp / "adapter")
+    torch.save(policy.state_dict(), ck_tmp / "optimizer.pt")
+    (ck_tmp / "state.json").write_text(json.dumps({"step": step, "stream": stream.state_dict()}))
+    if ck.exists():
+        shutil.rmtree(ck, ignore_errors=True)
+    ck_tmp.rename(ck)
+    if keep_checkpoints:
+        old = sorted(ckpts_dir.glob("step_*"), key=lambda p: int(p.name.split("_")[1]))[:-keep_checkpoints]
+        for o in old:
+            shutil.rmtree(o, ignore_errors=True)
+    return ck
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     out = Path(args.out)
@@ -136,6 +158,11 @@ def main(argv=None) -> None:
     state = json.loads((resume / "state.json").read_text()) if resume else None
     config = vars(args) | {"resumed_from": str(resume) if resume else None}
     (out / "config.json").write_text(json.dumps(config, indent=2))
+
+    for old_ad in sorted((out / "adapters").glob("step_*"), key=lambda p: int(p.name.split("_")[1])):
+        shutil.rmtree(old_ad, ignore_errors=True)
+    for tmp_ck in (out / "checkpoints").glob(".tmp_step_*"):
+        shutil.rmtree(tmp_ck, ignore_errors=True)
 
     engine = None
     if args.engine == "vllm":
@@ -170,135 +197,157 @@ def main(argv=None) -> None:
         engine.set_adapter(resume / "adapter", step)
         print(f"Resumed from {resume} at step {step}")
 
+    stop_requested = False
+    prev_handlers: dict[int, object] = {}
+
+    def _on_signal(signum, _frame):
+        nonlocal stop_requested
+        if stop_requested:
+            raise KeyboardInterrupt
+        stop_requested = True
+        print("\nStop requested: finishing current step, saving checkpoint, and exiting cleanly (press Ctrl+C again to abort immediately).", flush=True)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
     metrics_f = open(out / "metrics.jsonl", "a", encoding="utf-8")
     samples_f = open(out / "samples.jsonl", "a", encoding="utf-8")
     recent_adapters: list[Path] = []
     print(f"{args.method}: {args.puzzles_per_step} puzzles x {args.group_size} answers per step, up to {args.max_new_tokens:,} new tokens, model {args.model}")
 
-    while args.steps == 0 or step < args.steps:
-        t0 = time.time()
-        puzzles = stream.sample(args.puzzles_per_step)
-        prompt_ids = [policy.chat_ids(p["prompt"]) for p in puzzles]
-        if free_gpu:
-            policy.offload()
-        groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
-                                 top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
-        engine.sleep()
-        if free_gpu:
-            policy.onload()
-        t_gen = time.time() - t0
+    try:
+        while args.steps == 0 or step < args.steps:
+            t0 = time.time()
+            puzzles = stream.sample(args.puzzles_per_step)
+            prompt_ids = [policy.chat_ids(p["prompt"]) for p in puzzles]
+            if free_gpu:
+                policy.offload()
+            groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
+                                     top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
+            engine.sleep()
+            if free_gpu:
+                policy.onload()
+            t_gen = time.time() - t0
 
-        rows = []
-        for gi, (p, samples) in enumerate(zip(puzzles, groups)):
-            for s in samples:
-                g = grade_sample(s.text, p["answers"])
-                rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g,
-                             "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty)})
-        by_bucket = defaultdict(list)
-        for gi, p in enumerate(puzzles):
-            by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
-        for b, rates in by_bucket.items():
-            stream.update(b, statistics.fmean(rates))
+            rows = []
+            for gi, (p, samples) in enumerate(zip(puzzles, groups)):
+                for s in samples:
+                    g = grade_sample(s.text, p["answers"])
+                    rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g,
+                                 "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty)})
+            by_bucket = defaultdict(list)
+            for gi, p in enumerate(puzzles):
+                by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
+            for b, rates in by_bucket.items():
+                stream.update(b, statistics.fmean(rates))
 
-        t1 = time.time()
-        ot_stats = {}
-        if args.method == "grad-ot":
-            creative = [r["grade"].correct for r in rows]
-            if any(creative) and not all(creative):
-                sk = torch.stack([policy.sketch(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device),
-                                                len(r["sample"].prompt_ids), dim=args.ot_dim, seed=args.seed, mask=r["sample"].train_mask())
-                                  for r in rows])
-                s, ot_stats = ot_scores(sk, creative, [len(r["sample"].completion_ids) for r in rows])
-                bonus = [args.ot_lambda * min(1.0, max(-0.5, si)) if c else 0.0 for si, c in zip(s, creative)]
-                for r, b, si in zip(rows, bonus, s):
-                    r["reward"] += b
-                    r["ot_score"] = si
-                ot_stats["ot_bonus_mean"] = round(statistics.fmean(b for b, c in zip(bonus, creative) if c), 4)
-        t_sketch = time.time() - t1
+            t1 = time.time()
+            ot_stats = {}
+            if args.method == "grad-ot":
+                creative = [r["grade"].correct for r in rows]
+                if any(creative) and not all(creative):
+                    sk = torch.stack([policy.sketch(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device),
+                                                    len(r["sample"].prompt_ids), dim=args.ot_dim, seed=args.seed, mask=r["sample"].train_mask())
+                                      for r in rows])
+                    s, ot_stats = ot_scores(sk, creative, [len(r["sample"].completion_ids) for r in rows])
+                    bonus = [args.ot_lambda * min(1.0, max(-0.5, si)) if c else 0.0 for si, c in zip(s, creative)]
+                    for r, b, si in zip(rows, bonus, s):
+                        r["reward"] += b
+                        r["ot_score"] = si
+                    ot_stats["ot_bonus_mean"] = round(statistics.fmean(b for b, c in zip(bonus, creative) if c), 4)
+            t_sketch = time.time() - t1
 
-        for gi in range(len(puzzles)):
-            members = [r for r in rows if r["group"] == gi]
-            for r, a in zip(members, advantages([r["reward"] for r in members], args.advantage)):
-                r["adv"] = a
-        items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
-                  r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
-        t2 = time.time()
-        upd = policy.update(items, kl_coef=args.kl_coef) if items else {"stepped": False}
-        del items
-        t_train = time.time() - t2
+            for gi in range(len(puzzles)):
+                members = [r for r in rows if r["group"] == gi]
+                for r, a in zip(members, advantages([r["reward"] for r in members], args.advantage)):
+                    r["adv"] = a
+            items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
+                      r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
+            t2 = time.time()
+            upd = policy.update(items, kl_coef=args.kl_coef) if items else {"stepped": False}
+            del items
+            t_train = time.time() - t2
 
-        step += 1
-        adapter_dir = out / "adapters" / f"step_{step}"
-        policy.save_adapter(adapter_dir)
-        engine.set_adapter(adapter_dir, step)
-        recent_adapters.append(adapter_dir)
-        while len(recent_adapters) > 2:  # vLLM loads the newest at the next step; older ones can go
-            shutil.rmtree(recent_adapters.pop(0), ignore_errors=True)
-        peak_gib = None
-        if args.device == "cuda":
-            peak_gib = round(torch.cuda.max_memory_allocated() / 2**30, 2)  # the trainer's own peak; vLLM's share is set by --vllm-memory
-            torch.cuda.reset_peak_memory_stats()
-            torch.cuda.empty_cache()  # give the memory back before vLLM wakes
+            step += 1
+            adapter_dir = out / "adapters" / f"step_{step}"
+            policy.save_adapter(adapter_dir)
+            engine.set_adapter(adapter_dir, step)
+            recent_adapters.append(adapter_dir)
+            while len(recent_adapters) > 2:  # vLLM loads the newest at the next step; older ones can go
+                shutil.rmtree(recent_adapters.pop(0), ignore_errors=True)
+            peak_gib = None
+            if args.device == "cuda":
+                peak_gib = round(torch.cuda.max_memory_allocated() / 2**30, 2)  # the trainer's own peak; vLLM's share is set by --vllm-memory
+                torch.cuda.reset_peak_memory_stats()
+                torch.cuda.empty_cache()  # give the memory back before vLLM wakes
 
-        n = len(rows)
-        lengths = [len(r["sample"].completion_ids) for r in rows]
-        forced = [r for r in rows if r["sample"].forced]
-        informative = sum(1 for gi in range(len(puzzles)) if any(r["adv"] != 0.0 for r in rows if r["group"] == gi))
-        m = {
-            "step": step,
-            "pass_rate": round(sum(r["grade"].correct for r in rows) / n, 4),
-            "answered": round(sum(r["grade"].answered for r in rows) / n, 4),
-            "cut_off": round(sum(r["sample"].finish_reason == "length" for r in rows) / n, 4),
-            "looped": round(sum(r["sample"].finish_reason == "repetition" for r in rows) / n, 4),
-            "forced": round(len(forced) / n, 4),
-            "forced_correct": round(sum(r["grade"].correct for r in forced) / len(forced), 4) if forced else None,
-            "mean_tokens": round(statistics.fmean(lengths)),
-            "informative_groups": informative,
-            "groups": len(puzzles),
-            "by_bucket": {bucket_name(b): round(statistics.fmean(v), 3) for b, v in sorted(by_bucket.items())},
-            "bucket_pass_ema": {bucket_name(b): (None if p is None else round(p, 3)) for b, p in stream.pass_rate.items()},
-            "seconds": {"generate": round(t_gen), "sketch": round(t_sketch), "train": round(t_train), "total": round(time.time() - t0)},
-            "generated_tokens": sum(lengths),
-            "tokens_per_second": round(sum(lengths) / max(t_gen, 1e-9)),
-            "trainer_peak_gib": peak_gib,
-            **{k: v for k, v in upd.items()},
-            **ot_stats,
-        }
-        metrics_f.write(json.dumps(m) + "\n")
-        metrics_f.flush()
-        line = (f"step {step} | pass {m['pass_rate']:.3f} | answered {m['answered']:.2f} | cut off {m['cut_off']:.2f} | "
-                + (f"looped {m['looped']:.2f} | " if m["looped"] else "")
-                + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
-                + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
-        if upd.get("stepped"):
-            line += f" | pg {upd['pg_loss']:+.4f} | gnorm {upd['grad_norm']:.3f}"
-        if ot_stats:
-            line += f" | W1 {ot_stats['ot_w1']:.3f} dcos {ot_stats['ot_dcos']:+.3f}"
-        line += (f" | gen {fmt_min(t_gen)} ({m['tokens_per_second']:,} tok/s) train {fmt_min(t_train)}"
-                 + (f" sketch {fmt_min(t_sketch)}" if t_sketch > 1 else ""))
-        print(line, flush=True)
+            n = len(rows)
+            lengths = [len(r["sample"].completion_ids) for r in rows]
+            forced = [r for r in rows if r["sample"].forced]
+            informative = sum(1 for gi in range(len(puzzles)) if any(r["adv"] != 0.0 for r in rows if r["group"] == gi))
+            m = {
+                "step": step,
+                "pass_rate": round(sum(r["grade"].correct for r in rows) / n, 4),
+                "answered": round(sum(r["grade"].answered for r in rows) / n, 4),
+                "cut_off": round(sum(r["sample"].finish_reason == "length" for r in rows) / n, 4),
+                "looped": round(sum(r["sample"].finish_reason == "repetition" for r in rows) / n, 4),
+                "forced": round(len(forced) / n, 4),
+                "forced_correct": round(sum(r["grade"].correct for r in forced) / len(forced), 4) if forced else None,
+                "mean_tokens": round(statistics.fmean(lengths)),
+                "informative_groups": informative,
+                "groups": len(puzzles),
+                "by_bucket": {bucket_name(b): round(statistics.fmean(v), 3) for b, v in sorted(by_bucket.items())},
+                "bucket_pass_ema": {bucket_name(b): (None if p is None else round(p, 3)) for b, p in stream.pass_rate.items()},
+                "seconds": {"generate": round(t_gen), "sketch": round(t_sketch), "train": round(t_train), "total": round(time.time() - t0)},
+                "generated_tokens": sum(lengths),
+                "tokens_per_second": round(sum(lengths) / max(t_gen, 1e-9)),
+                "trainer_peak_gib": peak_gib,
+                **{k: v for k, v in upd.items()},
+                **ot_stats,
+            }
+            metrics_f.write(json.dumps(m) + "\n")
+            metrics_f.flush()
+            line = (f"step {step} | pass {m['pass_rate']:.3f} | answered {m['answered']:.2f} | cut off {m['cut_off']:.2f} | "
+                    + (f"looped {m['looped']:.2f} | " if m["looped"] else "")
+                    + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
+                    + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
+            if upd.get("stepped"):
+                line += f" | pg {upd['pg_loss']:+.4f} | gnorm {upd['grad_norm']:.3f}"
+            if ot_stats:
+                line += f" | W1 {ot_stats['ot_w1']:.3f} dcos {ot_stats['ot_dcos']:+.3f}"
+            line += (f" | gen {fmt_min(t_gen)} ({m['tokens_per_second']:,} tok/s) train {fmt_min(t_train)}"
+                     + (f" sketch {fmt_min(t_sketch)}" if t_sketch > 1 else ""))
+            print(line, flush=True)
 
-        if step == 1 or step % 10 == 0:  # a few answers to read
-            for r in rows[: args.group_size]:
-                samples_f.write(json.dumps({"step": step, "bucket": bucket_name(r["puzzle"]["bucket"]), "reward": r["reward"], "adv": r["adv"],
-                                            "reference": r["puzzle"]["answers"][0], "predicted": r["grade"].predicted,
-                                            "finish_reason": r["sample"].finish_reason, "forced": r["sample"].forced,
-                                            "text": r["sample"].text[-6000:]}, ensure_ascii=False) + "\n")
-            samples_f.flush()
+            if step == 1 or step % 10 == 0:  # a few answers to read
+                for r in rows[: args.group_size]:
+                    samples_f.write(json.dumps({"step": step, "bucket": bucket_name(r["puzzle"]["bucket"]), "reward": r["reward"], "adv": r["adv"],
+                                                "reference": r["puzzle"]["answers"][0], "predicted": r["grade"].predicted,
+                                                "finish_reason": r["sample"].finish_reason, "forced": r["sample"].forced,
+                                                "text": r["sample"].text[-6000:]}, ensure_ascii=False) + "\n")
+                samples_f.flush()
 
-        if step % args.save_every == 0 or (args.steps and step == args.steps):
-            ck = out / "checkpoints" / f"step_{step}"
-            policy.save_adapter(ck / "adapter")
-            torch.save(policy.state_dict(), ck / "optimizer.pt")
-            (ck / "state.json").write_text(json.dumps({"step": step, "stream": stream.state_dict()}))
-            if args.keep_checkpoints:
-                old = sorted((out / "checkpoints").glob("step_*"), key=lambda p: int(p.name.split("_")[1]))[:-args.keep_checkpoints]
-                for o in old:
-                    shutil.rmtree(o, ignore_errors=True)
-            print(f"saved checkpoint {ck}", flush=True)
+            if step % args.save_every == 0 or (args.steps and step == args.steps) or stop_requested:
+                ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                print(f"saved checkpoint {ck}", flush=True)
 
-    metrics_f.close()
-    samples_f.close()
+            if stop_requested:
+                break
+    finally:
+        for sig, h in prev_handlers.items():
+            try:
+                signal.signal(sig, h)
+            except (ValueError, OSError):
+                pass
+        metrics_f.close()
+        samples_f.close()
+        engine.close()
 
 
 if __name__ == "__main__":
