@@ -10,8 +10,8 @@ LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", 
 SKETCH_MODULES = {"attn": ("q_proj", "k_proj", "v_proj", "o_proj"), "all": LORA_TARGETS}
 
 
-def _chunk_logprobs(hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    logits = torch.nn.functional.linear(hidden, weight).float()
+def _chunk_logprobs(hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
+    logits = torch.nn.functional.linear(hidden, weight).float() / temperature
     return logits.log_softmax(-1).gather(-1, targets[:, None]).squeeze(-1)
 
 
@@ -28,11 +28,12 @@ def _fused_attention_works(device: torch.device, dtype: torch.dtype) -> bool:
 class Policy:
     def __init__(self, model_name: str, device: str, dtype: torch.dtype, *, lora_r: int = 32, lora_alpha: int = 64,
                  lr: float = 1e-5, warmup_steps: int = 3, adapter: str | None = None, grad_checkpointing: bool = True,
-                 logit_chunk: int = 512, sketch_layers: int = 4, sketch_modules: str = "attn"):
+                 logit_chunk: int = 512, sketch_layers: int = 4, sketch_modules: str = "attn", temperature: float = 1.0):
         from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.device, self.dtype, self.logit_chunk = torch.device(device), dtype, logit_chunk
+        self.temperature = temperature  # log-probabilities of the distribution answers are sampled from
         if self.device.type == "cuda":
             # Never the math attention kernel: it stores the whole attention matrix and runs out of memory on long
             # answers. Flash and memory-efficient kernels lack grouped-query support on some GPUs, so transformers
@@ -69,9 +70,39 @@ class Policy:
             for name, module in layer.named_modules()
             if name.rsplit(".", 1)[-1] in names and hasattr(module, "base_layer")
         ]
+        self.frozen = [p for p in self.model.parameters() if not p.requires_grad]
+        self._host: list[torch.Tensor] | None = None  # CPU copies of the frozen weights, made at the first offload
+        self.offloaded = False
         self.opt = torch.optim.AdamW(self.params, lr=lr, betas=(0.9, 0.99), weight_decay=0.0)
         self.sched = torch.optim.lr_scheduler.LambdaLR(self.opt, lambda s: min(1.0, (s + 1) / max(1, warmup_steps)))
         self.scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
+
+    def offload(self) -> None:
+        """Move the frozen base weights to CPU memory so vLLM can use the GPU while it samples. They never change, so
+        the CPU copy is made once and moving them back is one copy per step. The adapter and optimizer state stay."""
+        if self.device.type != "cuda" or self.offloaded:
+            return
+        if self._host is None:
+            self._host = []
+            for p in self.frozen:
+                try:
+                    h = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)  # pinned: about twice as fast to copy back
+                except RuntimeError:
+                    h = torch.empty(p.shape, dtype=p.dtype)
+                self._host.append(h.copy_(p.data))
+        for p, h in zip(self.frozen, self._host):
+            p.data = h
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        self.offloaded = True
+
+    def onload(self) -> None:
+        if not self.offloaded:
+            return
+        for p, h in zip(self.frozen, self._host):
+            p.data = h.to(self.device, non_blocking=True)
+        torch.cuda.synchronize(self.device)
+        self.offloaded = False
 
     def chat_ids(self, prompt: str) -> list[int]:
         """The puzzle as one user message, thinking on: what the benchmark sends."""
@@ -79,19 +110,21 @@ class Policy:
         return self.tok(text, add_special_tokens=False)["input_ids"]
 
     def completion_logprobs(self, ids: torch.Tensor, n_prompt: int) -> torch.Tensor:
-        """Log-probability of each completion token; logits are made a chunk at a time, never for the whole sequence."""
+        """Log-probability of each completion token at the sampling temperature; logits are made a chunk at a time,
+        never for the whole sequence."""
         hidden = self.decoder(input_ids=ids[None]).last_hidden_state[0, n_prompt - 1:-1]
         targets = ids[n_prompt:]
         weight, c = self.lm_head.weight, self.logit_chunk
         if torch.is_grad_enabled():
-            parts = [checkpoint(_chunk_logprobs, hidden[i:i + c], weight, targets[i:i + c], use_reentrant=False) for i in range(0, len(targets), c)]
+            parts = [checkpoint(_chunk_logprobs, hidden[i:i + c], weight, targets[i:i + c], self.temperature, use_reentrant=False)
+                     for i in range(0, len(targets), c)]
         else:
-            parts = [_chunk_logprobs(hidden[i:i + c], weight, targets[i:i + c]) for i in range(0, len(targets), c)]
+            parts = [_chunk_logprobs(hidden[i:i + c], weight, targets[i:i + c], self.temperature) for i in range(0, len(targets), c)]
         return torch.cat(parts)
 
-    def sketch(self, ids: torch.Tensor, n_prompt: int, dim: int = 512, seed: int = 0) -> torch.Tensor:
-        """u(y): the CountSketched gradient of the mean completion log-probability with respect to the top layers'
-        projection weights, on the unit sphere (CPU)."""
+    def sketch(self, ids: torch.Tensor, n_prompt: int, dim: int = 512, seed: int = 0, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """u(y): the CountSketched gradient of the mean completion log-probability (over the tokens in mask) with
+        respect to the top layers' projection weights, on the unit sphere (CPU)."""
         flags = [p.requires_grad for p in self.params]
         for p in self.params:
             p.requires_grad_(False)
@@ -99,7 +132,8 @@ class Policy:
             w.requires_grad_(True)
         try:
             logp = self.completion_logprobs(ids, n_prompt)
-            grads = torch.autograd.grad(logp.mean() * 256.0, self.sketch_weights)  # scaled so fp16 grads do not underflow
+            mean = logp.mean() if mask is None else (logp * mask).sum() / mask.sum().clamp_min(1.0)
+            grads = torch.autograd.grad(mean * 256.0, self.sketch_weights)  # scaled so fp16 grads do not underflow
         finally:
             for w in self.sketch_weights:
                 w.requires_grad_(False)
@@ -109,26 +143,30 @@ class Policy:
         del grads
         return (u / u.norm().clamp_min(1e-12)).cpu()
 
-    def update(self, items: list[tuple[torch.Tensor, int, float]], kl_coef: float = 0.0, max_grad_norm: float = 1.0) -> dict:
-        """One optimizer step on (ids, n_prompt, advantage) items: the policy-gradient loss summed over completion
-        tokens and divided by their total count (DAPO's token-level average), plus an optional k3 KL to the starting
-        model (the adapter switched off)."""
-        total = sum(len(ids) - n for ids, n, _ in items)
+    def update(self, items: list[tuple], kl_coef: float = 0.0, max_grad_norm: float = 1.0) -> dict:
+        """One optimizer step on (ids, n_prompt, advantage[, mask]) items: the policy-gradient loss summed over the
+        completion tokens the model sampled (mask 1) and divided by their total count (DAPO's token-level average),
+        plus an optional k3 KL to the starting model (the adapter switched off)."""
+        items = [(it[0], it[1], it[2], it[3] if len(it) > 3 else None) for it in items]
+        masks = [None if m is None else m.to(ids.device, torch.float32) for ids, _, _, m in items]
+        total = sum(float(m.sum()) if m is not None else len(ids) - n for (ids, n, _, _), m in zip(items, masks))
         self.opt.zero_grad(set_to_none=True)
         pg_sum = kl_sum = 0.0
-        for ids, n_prompt, adv in items:
+        for (ids, n_prompt, adv, _), mask in zip(items, masks):
             logp = self.completion_logprobs(ids, n_prompt)
-            loss = -adv * logp.sum() / total
+            w = logp if mask is None else logp * mask
+            loss = -adv * w.sum() / total
             pg_sum += float(loss.detach())
             if kl_coef:
                 with torch.no_grad(), self.model.disable_adapter():
                     ref = self.completion_logprobs(ids, n_prompt)
                 d = ref - logp
-                kl = (d.exp() - d - 1).sum() / total
+                k3 = d.exp() - d - 1
+                kl = (k3 if mask is None else k3 * mask).sum() / total
                 kl_sum += float(kl.detach())
                 loss = loss + kl_coef * kl
             (self.scaler.scale(loss) if self.scaler else loss).backward()
-            del logp, loss
+            del logp, w, loss
         if self.scaler:
             self.scaler.unscale_(self.opt)
         grad_norm = float(torch.nn.utils.clip_grad_norm_(self.params, max_grad_norm))

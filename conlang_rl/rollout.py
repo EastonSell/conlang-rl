@@ -1,8 +1,14 @@
-"""Sampling answers: vLLM with the newest LoRA adapter hot-loaded each step, or plain transformers (tests, CPU)."""
+"""Sampling answers: vLLM with the newest LoRA adapter hot-loaded each step, or plain transformers (tests, CPU).
+
+An answer still reasoning at the token limit can be made to answer: the engine appends a short "out of time" line
+that closes the reasoning and samples a brief reply after it, so the answer can be graded instead of wasted.
+"""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+
+FORCE_TEXT = "\n\nI am out of time, so I will give my best answer now.\n</think>\n\n"
 
 
 @dataclass
@@ -11,6 +17,44 @@ class Sample:
     completion_ids: list[int]
     text: str
     finish_reason: str  # "stop", or "length" when cut off at max_tokens
+    forced_at: int | None = None  # where the inserted FORCE_TEXT tokens start in completion_ids
+    n_forced: int = 0  # how many inserted tokens; they are not the model's and are left out of training
+
+    @property
+    def forced(self) -> bool:
+        return self.forced_at is not None
+
+    def train_mask(self):
+        """1.0 for the completion tokens the model sampled, 0.0 for the inserted ones (None when nothing was inserted)."""
+        if not self.forced:
+            return None
+        import torch
+
+        m = torch.ones(len(self.completion_ids))
+        m[self.forced_at:self.forced_at + self.n_forced] = 0.0
+        return m
+
+
+class Engine:
+    def _sample(self, prompts: list[list[int]], n: int, temperature: float, top_p: float, max_tokens: int,
+                top_k: int = 0) -> list[list[tuple[list[int], str, str]]]:
+        """(completion ids, text, finish reason) for n samples of each prompt."""
+        raise NotImplementedError
+
+    def generate(self, prompt_ids: list[list[int]], n: int, temperature: float, top_p: float, max_tokens: int, *,
+                 top_k: int = 0, force_ids: list[int] | None = None, answer_tokens: int = 0) -> list[list[Sample]]:
+        groups = [[Sample(list(ids), list(c), t, f) for c, t, f in outs]
+                  for ids, outs in zip(prompt_ids, self._sample(prompt_ids, n, temperature, top_p, max_tokens, top_k))]
+        if force_ids and answer_tokens:
+            cut = [s for g in groups for s in g if s.finish_reason == "length" and "</think>" not in s.text]
+            if cut:
+                conts = self._sample([s.prompt_ids + s.completion_ids + list(force_ids) for s in cut], 1, temperature, top_p,
+                                     answer_tokens, top_k)
+                for s, [(c, t, _)] in zip(cut, conts):
+                    s.forced_at, s.n_forced = len(s.completion_ids), len(force_ids)
+                    s.completion_ids = s.completion_ids + list(force_ids) + list(c)
+                    s.text = s.text + FORCE_TEXT + t
+        return groups
 
 
 def vllm_dtype() -> str:
@@ -20,9 +64,11 @@ def vllm_dtype() -> str:
     return "bfloat16" if torch.cuda.get_device_capability(0) >= (8, 0) else "half"
 
 
-class VLLMEngine:
+class VLLMEngine(Engine):
+    frees_trainer_memory = True  # the trainer moves its frozen weights off the GPU while vLLM samples
+
     def __init__(self, model: str, *, max_model_len: int, gpu_memory_utilization: float, lora_rank: int, seed: int,
-                 sleep: bool, enforce_eager: bool = False):
+                 sleep: bool, enforce_eager: bool = False, kv_cache_dtype: str = "auto"):
         dtype = vllm_dtype()
         if dtype == "half":
             os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")  # as on the Kaggle T4s
@@ -31,7 +77,7 @@ class VLLMEngine:
         self.llm = LLM(
             model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
             enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
-            enable_sleep_mode=sleep, enforce_eager=enforce_eager,
+            enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype,
         )
         self.sleep_enabled, self.asleep, self.lora = sleep, False, None
 
@@ -51,18 +97,19 @@ class VLLMEngine:
             self.llm.wake_up()
             self.asleep = False
 
-    def generate(self, prompt_ids: list[list[int]], n: int, temperature: float, top_p: float, max_tokens: int) -> list[list[Sample]]:
+    def _sample(self, prompts, n, temperature, top_p, max_tokens, top_k=0):
         from vllm import SamplingParams
 
         self.wake()
-        params = SamplingParams(n=n, temperature=temperature, top_p=top_p, max_tokens=max_tokens)
-        prompts = [{"prompt_token_ids": ids} for ids in prompt_ids]
-        outs = self.llm.generate(prompts, params, lora_request=self.lora, use_tqdm=False)
-        return [[Sample(list(ids), list(c.token_ids), c.text, c.finish_reason or "stop") for c in o.outputs] for o, ids in zip(outs, prompt_ids)]
+        params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens)
+        outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, lora_request=self.lora, use_tqdm=False)
+        return [[(list(c.token_ids), c.text, c.finish_reason or "stop") for c in o.outputs] for o in outs]
 
 
-class HFEngine:
+class HFEngine(Engine):
     """Sampling with transformers on the policy itself: slow, for tests and machines without vLLM."""
+
+    frees_trainer_memory = False
 
     def __init__(self, policy):
         self.policy = policy
@@ -76,7 +123,7 @@ class HFEngine:
     def wake(self) -> None:
         pass
 
-    def generate(self, prompt_ids: list[list[int]], n: int, temperature: float, top_p: float, max_tokens: int) -> list[list[Sample]]:
+    def _sample(self, prompts, n, temperature, top_p, max_tokens, top_k=0):
         import torch
 
         model, tok = self.policy.model, self.policy.tok
@@ -84,18 +131,18 @@ class HFEngine:
         model.eval()
         groups = []
         try:
-            for ids in prompt_ids:
+            for ids in prompts:
                 x = torch.tensor([ids] * n, device=self.policy.device)
                 with torch.no_grad():
                     out = model.generate(input_ids=x, attention_mask=torch.ones_like(x), do_sample=True, temperature=temperature,
-                                         top_p=top_p, top_k=0, max_new_tokens=max_tokens, use_cache=True,
+                                         top_p=top_p, top_k=top_k, max_new_tokens=max_tokens, use_cache=True,
                                          eos_token_id=sorted(eos), pad_token_id=sorted(eos)[0])
                 samples = []
                 for row in out[:, len(ids):].tolist():
                     cut = next((i + 1 for i, t in enumerate(row) if t in eos), None)
                     comp = row[:cut] if cut else row
                     text = tok.decode([t for t in comp if t not in eos], skip_special_tokens=False)
-                    samples.append(Sample(list(ids), comp, text, "stop" if cut else "length"))
+                    samples.append((comp, text, "stop" if cut else "length"))
                 groups.append(samples)
         finally:
             model.train()

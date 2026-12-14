@@ -40,12 +40,13 @@ def test_two_steps(tiny_model, tmp_path, monkeypatch, method):
     def run(steps):
         train.main(["--model", str(tiny_model), "--out", str(out), "--method", method, "--engine", "hf", "--device", "cpu",
                     "--steps", str(steps), "--puzzles-per-step", "3", "--group-size", "4", "--max-new-tokens", "12",
-                    "--save-every", "2", "--ot-layers", "2"])
+                    "--answer-tokens", "5", "--save-every", "2", "--ot-layers", "2"])
         return [json.loads(l) for l in open(out / "metrics.jsonl")]
 
     metrics = run(2)
     assert [m["step"] for m in metrics] == [1, 2]
     assert all(m["stepped"] for m in metrics)
+    assert all(m["forced"] > 0 for m in metrics)  # a random model never closes its reasoning in 12 tokens
     if method == "grad-ot":
         assert all("ot_w1" in m for m in metrics)
     assert (out / "checkpoints" / "step_2" / "adapter" / "adapter_model.safetensors").exists()
@@ -67,3 +68,62 @@ def test_policy_update_moves_toward_positive_advantage(tiny_model):
     assert after > before
     u = pol.sketch(ids, n, dim=64)
     assert u.shape == (64,) and abs(float(u.norm()) - 1) < 1e-5
+
+
+def test_masked_tokens_are_not_trained(tiny_model):
+    """Masking the last k completion tokens gives the loss of the completion without them (attention is causal)."""
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, lr=0.0, warmup_steps=1, sketch_layers=2)
+    ids = torch.tensor(pol.chat_ids("hello") + [11, 22, 33, 44, 55, 66])
+    n = len(ids) - 6
+    mask = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    masked = pol.update([(ids, n, 1.0, mask)])["pg_loss"]
+    short = pol.update([(ids[:-3], n, 1.0)])["pg_loss"]
+    assert abs(masked - short) < 1e-5
+    assert pol.update([(ids, n, 1.0, torch.ones(6))])["pg_loss"] == pytest.approx(pol.update([(ids, n, 1.0)])["pg_loss"], abs=1e-6)
+
+
+def test_forced_answer_follows_cut_off_reasoning():
+    from conlang_rl.rollout import FORCE_TEXT, Engine
+
+    class Fake(Engine):
+        def __init__(self):
+            self.calls = []
+
+        def _sample(self, prompts, n, temperature, top_p, max_tokens, top_k=0):
+            self.calls.append((prompts, n, max_tokens))
+            if len(self.calls) == 1:  # first pass: one answer finishes, one runs out of tokens
+                return [[([1, 2], "<think>a</think><answer>x</answer>", "stop"), ([3, 4, 5], "<think>still going", "length")]]
+            return [[([9], "<answer>y</answer>", "stop")]]
+
+    eng = Fake()
+    [[done, cut]] = eng.generate([[7, 7]], 2, 1.0, 1.0, 3, force_ids=[100, 101], answer_tokens=8)
+    assert eng.calls[1] == ([[7, 7, 3, 4, 5, 100, 101]], 1, 8)
+    assert not done.forced and done.train_mask() is None
+    assert cut.forced and cut.completion_ids == [3, 4, 5, 100, 101, 9]
+    assert cut.text == "<think>still going" + FORCE_TEXT + "<answer>y</answer>"
+    assert cut.train_mask().tolist() == [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+
+
+def test_reward_order():
+    from conlang_rl.grading import Grade
+    from conlang_rl.train import reward_of
+
+    right, wrong, none = (Grade(c, a, True, "x") for c, a in ((True, True), (False, True), (False, False)))
+    order = [reward_of(right, -0.5), reward_of(right, -0.5, True, 0.3), reward_of(wrong, -0.5), reward_of(wrong, -0.5, True, 0.3),
+             reward_of(none, -0.5, True, 0.3)]
+    assert order == sorted(order, reverse=True) and order[-1] == -0.5
+
+
+def test_logprobs_follow_the_sampling_temperature(tiny_model):
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2, temperature=0.6)
+    ids = torch.tensor(pol.chat_ids("hello") + [11, 22, 33])
+    n = len(ids) - 3
+    with torch.no_grad():
+        got = pol.completion_logprobs(ids, n)
+        logits = pol.model(input_ids=ids[None]).logits[0, n - 1:-1].float()
+    want = (logits / 0.6).log_softmax(-1).gather(-1, ids[n:, None]).squeeze(-1)
+    assert torch.allclose(got, want, atol=1e-4)

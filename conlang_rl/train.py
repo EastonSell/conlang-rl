@@ -25,10 +25,13 @@ def parse_args(argv=None):
     ap.add_argument("--steps", type=int, default=0, help="stop after this many steps (0: run until stopped)")
     ap.add_argument("--puzzles-per-step", type=int, default=16)
     ap.add_argument("--group-size", type=int, default=8, help="answers sampled per puzzle")
-    ap.add_argument("--max-new-tokens", type=int, default=4096, help="answers longer than this are cut off and count as no answer")
-    ap.add_argument("--max-model-len", type=int, default=6144, help="prompts are under 1,100 tokens, so 6,144 leaves room for --max-new-tokens 4096")
-    ap.add_argument("--temperature", type=float, default=1.0)
-    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--max-new-tokens", type=int, default=4096, help="reasoning budget: an answer still reasoning here is told to answer now (see --answer-tokens)")
+    ap.add_argument("--answer-tokens", type=int, default=384, help="tokens for the forced reply after the budget runs out (0: no forcing; cut-off answers count as no answer)")
+    ap.add_argument("--forced-penalty", type=float, default=0.3, help="subtracted from the reward of a forced answer, so answering within the budget is preferred")
+    ap.add_argument("--max-model-len", type=int, default=None, help="default: room for the longest prompt (under 1,100 tokens), --max-new-tokens and --answer-tokens")
+    ap.add_argument("--temperature", type=float, default=0.6, help="sampling temperature; the trainer's log-probabilities use the same one")
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--top-k", type=int, default=20, help="0: no top-k cut. 0.6 / 0.95 / 20 are the benchmark's (and Qwen3's thinking-mode) settings")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--warmup-steps", type=int, default=3)
     ap.add_argument("--lora-r", type=int, default=32)
@@ -45,7 +48,8 @@ def parse_args(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--engine", choices=("vllm", "hf"), default="vllm")
     ap.add_argument("--gpu", default="largest", help="largest, smallest, or an nvidia-smi index")
-    ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default 0.55 with sleep mode, 0.40 without)")
+    ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
+    ap.add_argument("--kv-cache-dtype", default="auto", help="vLLM's KV cache type: auto (the model's) or fp8, which fits about twice as many answers at once on GPUs that support it")
     ap.add_argument("--no-vllm-sleep", action="store_true", help="keep vLLM's memory while training (needs a lower --vllm-memory)")
     ap.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs in vLLM: less memory, slower")
     ap.add_argument("--logit-chunk", type=int, default=512)
@@ -62,8 +66,20 @@ def grade_sample(text: str, answers: list[str]):
     return grade(text, answers)
 
 
-def reward_of(g, no_answer_reward: float) -> float:
-    return 1.0 if g.correct else (0.0 if g.answered else no_answer_reward)
+def reward_of(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0) -> float:
+    """1 right, 0 wrong, no_answer_reward with no answer; a forced answer (the budget ran out) loses forced_penalty."""
+    if not g.answered:
+        return no_answer_reward
+    return (1.0 if g.correct else 0.0) - (forced_penalty if forced else 0.0)
+
+
+def vllm_memory_share(reserve_gib: float = 1.5) -> float:
+    """All the GPU memory that is free now (the display and other programs keep theirs), less what the trainer keeps
+    on the GPU while vLLM samples: its CUDA context, the adapter and the optimizer state."""
+    import torch
+
+    free, total = torch.cuda.mem_get_info()
+    return round(max(0.3, min(0.92, (free - reserve_gib * 2**30) / total)), 3)
 
 
 def latest_checkpoint(out: Path):
@@ -91,7 +107,7 @@ def main(argv=None) -> None:
     from .grad_ot import scores as ot_scores
     from .policy import Policy
     from .puzzles import PuzzleStream, bucket_name
-    from .rollout import HFEngine, VLLMEngine
+    from .rollout import FORCE_TEXT, HFEngine, VLLMEngine
 
     torch.manual_seed(args.seed)
     if args.device == "cuda":
@@ -101,6 +117,8 @@ def main(argv=None) -> None:
     else:
         dtype = torch.float32
 
+    if args.max_model_len is None:
+        args.max_model_len = 1280 + args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
     resume = None if args.no_resume else latest_checkpoint(out)
     state = json.loads((resume / "state.json").read_text()) if resume else None
     config = vars(args) | {"resumed_from": str(resume) if resume else None}
@@ -109,15 +127,19 @@ def main(argv=None) -> None:
     engine = None
     if args.engine == "vllm":
         sleep = not args.no_vllm_sleep
-        mem = args.vllm_memory or (0.55 if sleep else 0.40)
+        mem = args.vllm_memory or (vllm_memory_share() if sleep else 0.40)
+        print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
         engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
-                            seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager)
+                            seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=args.kv_cache_dtype)
         engine.sleep()  # the trainer loads next, into the memory vLLM gives back
     policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
                     warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
-                    logit_chunk=args.logit_chunk, sketch_layers=args.ot_layers, sketch_modules=args.ot_modules)
+                    logit_chunk=args.logit_chunk, sketch_layers=args.ot_layers, sketch_modules=args.ot_modules,
+                    temperature=args.temperature)
     if engine is None:
         engine = HFEngine(policy)
+    free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep
+    force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if args.answer_tokens else None
     stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, rng_seed=args.seed)
     step = 0
     if resume:
@@ -136,15 +158,21 @@ def main(argv=None) -> None:
         t0 = time.time()
         puzzles = stream.sample(args.puzzles_per_step)
         prompt_ids = [policy.chat_ids(p["prompt"]) for p in puzzles]
-        groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens)
+        if free_gpu:
+            policy.offload()
+        groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
+                                 top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
         engine.sleep()
+        if free_gpu:
+            policy.onload()
         t_gen = time.time() - t0
 
         rows = []
         for gi, (p, samples) in enumerate(zip(puzzles, groups)):
             for s in samples:
                 g = grade_sample(s.text, p["answers"])
-                rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g, "reward": reward_of(g, args.no_answer_reward)})
+                rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g,
+                             "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty)})
         by_bucket = defaultdict(list)
         for gi, p in enumerate(puzzles):
             by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
@@ -157,7 +185,8 @@ def main(argv=None) -> None:
             creative = [r["grade"].correct for r in rows]
             if any(creative) and not all(creative):
                 sk = torch.stack([policy.sketch(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device),
-                                                len(r["sample"].prompt_ids), dim=args.ot_dim, seed=args.seed) for r in rows])
+                                                len(r["sample"].prompt_ids), dim=args.ot_dim, seed=args.seed, mask=r["sample"].train_mask())
+                                  for r in rows])
                 s, ot_stats = ot_scores(sk, creative, [len(r["sample"].completion_ids) for r in rows])
                 bonus = [args.ot_lambda * min(1.0, max(-0.5, si)) if c else 0.0 for si, c in zip(s, creative)]
                 for r, b, si in zip(rows, bonus, s):
@@ -170,8 +199,8 @@ def main(argv=None) -> None:
             members = [r for r in rows if r["group"] == gi]
             for r, a in zip(members, advantages([r["reward"] for r in members], args.advantage)):
                 r["adv"] = a
-        items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"])
-                 for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
+        items = [(torch.tensor(r["sample"].prompt_ids + r["sample"].completion_ids, device=policy.device), len(r["sample"].prompt_ids), r["adv"],
+                  r["sample"].train_mask()) for r in rows if r["adv"] != 0.0 and r["sample"].completion_ids]
         t2 = time.time()
         upd = policy.update(items, kl_coef=args.kl_coef) if items else {"stepped": False}
         del items
@@ -192,12 +221,15 @@ def main(argv=None) -> None:
 
         n = len(rows)
         lengths = [len(r["sample"].completion_ids) for r in rows]
+        forced = [r for r in rows if r["sample"].forced]
         informative = sum(1 for gi in range(len(puzzles)) if any(r["adv"] != 0.0 for r in rows if r["group"] == gi))
         m = {
             "step": step,
             "pass_rate": round(sum(r["grade"].correct for r in rows) / n, 4),
             "answered": round(sum(r["grade"].answered for r in rows) / n, 4),
             "cut_off": round(sum(r["sample"].finish_reason == "length" for r in rows) / n, 4),
+            "forced": round(len(forced) / n, 4),
+            "forced_correct": round(sum(r["grade"].correct for r in forced) / len(forced), 4) if forced else None,
             "mean_tokens": round(statistics.fmean(lengths)),
             "informative_groups": informative,
             "groups": len(puzzles),
@@ -205,6 +237,7 @@ def main(argv=None) -> None:
             "bucket_pass_ema": {bucket_name(b): (None if p is None else round(p, 3)) for b, p in stream.pass_rate.items()},
             "seconds": {"generate": round(t_gen), "sketch": round(t_sketch), "train": round(t_train), "total": round(time.time() - t0)},
             "generated_tokens": sum(lengths),
+            "tokens_per_second": round(sum(lengths) / max(t_gen, 1e-9)),
             "trainer_peak_gib": peak_gib,
             **{k: v for k, v in upd.items()},
             **ot_stats,
@@ -212,19 +245,22 @@ def main(argv=None) -> None:
         metrics_f.write(json.dumps(m) + "\n")
         metrics_f.flush()
         line = (f"step {step} | pass {m['pass_rate']:.3f} | answered {m['answered']:.2f} | cut off {m['cut_off']:.2f} | "
-                f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
+                + (f"forced right {m['forced_correct']:.2f} | " if forced else "")
+                + f"{m['mean_tokens']:,} tok | informative {informative}/{len(puzzles)}")
         if upd.get("stepped"):
             line += f" | pg {upd['pg_loss']:+.4f} | gnorm {upd['grad_norm']:.3f}"
         if ot_stats:
             line += f" | W1 {ot_stats['ot_w1']:.3f} dcos {ot_stats['ot_dcos']:+.3f}"
-        line += f" | gen {fmt_min(t_gen)} train {fmt_min(t_train)}" + (f" sketch {fmt_min(t_sketch)}" if t_sketch > 1 else "")
+        line += (f" | gen {fmt_min(t_gen)} ({m['tokens_per_second']:,} tok/s) train {fmt_min(t_train)}"
+                 + (f" sketch {fmt_min(t_sketch)}" if t_sketch > 1 else ""))
         print(line, flush=True)
 
         if step == 1 or step % 10 == 0:  # a few answers to read
             for r in rows[: args.group_size]:
                 samples_f.write(json.dumps({"step": step, "bucket": bucket_name(r["puzzle"]["bucket"]), "reward": r["reward"], "adv": r["adv"],
                                             "reference": r["puzzle"]["answers"][0], "predicted": r["grade"].predicted,
-                                            "finish_reason": r["sample"].finish_reason, "text": r["sample"].text[-6000:]}, ensure_ascii=False) + "\n")
+                                            "finish_reason": r["sample"].finish_reason, "forced": r["sample"].forced,
+                                            "text": r["sample"].text[-6000:]}, ensure_ascii=False) + "\n")
             samples_f.flush()
 
         if step % args.save_every == 0 or (args.steps and step == args.steps):

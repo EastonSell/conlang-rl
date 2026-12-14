@@ -8,7 +8,9 @@ traces; 10.4% on the benchmark) and trains a new LoRA adapter on top.
 
 Two methods, identical except for the reward:
 
-- `grpo`: a correct answer earns 1, a wrong one 0, and no answer (cut off, or no `<answer>` tag) -0.5.
+- `grpo`: a correct answer earns 1, a wrong one 0, and no answer (no `<answer>` tag) -0.5. An answer still reasoning
+  when its 4,096-token budget runs out is told it is out of time and writes a short reply, which is graded like any
+  other but earns 0.3 less (0.7 right, -0.3 wrong), so finishing within the budget pays.
 - `grad-ot`: the same, plus the Grad-OT bonus from
   [Training Algorithmic Creativity with Policy-Gradient Optimal Transport](https://gradient-compass-lab.lovable.app/)
   (see [How Grad-OT is used here](#how-grad-ot-is-used-here)).
@@ -21,7 +23,9 @@ exactly as the Kaggle notebooks graded the fine-tuned models.
 
 1. Draw 16 fresh puzzles from the generator. Puzzles of the benchmark's word-order and case combinations (the test
    split's) are never drawn, so the benchmark stays unseen; `tests/test_core.py` checks this.
-2. Sample 8 answers to each with vLLM, using the newest adapter.
+2. Sample 8 answers to each with vLLM, using the newest adapter. Answers that reach the reasoning budget get the line
+   "I am out of time, so I will give my best answer now." and the end of the reasoning appended, then up to 384
+   tokens to answer. The appended tokens are not the model's, so they are left out of training.
 3. Grade every answer with the benchmark's checker: the last `<answer>` after the reasoning.
 4. Turn rewards into advantages within each puzzle's group of 8. Groups where all 8 got the same reward teach nothing
    and are skipped.
@@ -37,7 +41,7 @@ Made for an RTX 5070 Ti (16 GB) plus an RTX 2070 Super (8 GB):
 
 | GPU | Job |
 |---|---|
-| 5070 Ti | training and answer sampling, sharing the card: vLLM sleeps while the trainer runs |
+| 5070 Ti | training and answer sampling, sharing the card: vLLM sleeps while the trainer runs, and the trainer moves its copy of the model to CPU memory while vLLM samples, so vLLM gets nearly all of the card |
 | 2070 Super | scoring checkpoints on the benchmark while training continues |
 
 Plug your monitor into the 2070 Super so the 5070 Ti's memory stays free. One GPU also works: run training, then score
@@ -94,9 +98,10 @@ Compare the runs:
 ```
 
 Each step prints a line like
-`step 12 | pass 0.231 | answered 0.71 | cut off 0.08 | 2,350 tok | informative 9/16 | pg -0.0123 | gnorm 0.310 | gen 3.1m train 1.2m`:
-the share of answers that were right, that gave an answer, and that were cut off; mean answer length; how many puzzles
-had mixed results (only those train); the loss and gradient norm; and the minutes spent sampling and training.
+`step 12 | pass 0.231 | answered 0.97 | cut off 0.40 | forced right 0.05 | 2,350 tok | informative 12/16 | pg -0.0123 | gnorm 0.310 | gen 3.1m (2,100 tok/s) train 1.2m`:
+the share of answers that were right, that gave an answer, and that reached the budget; how many of those forced
+answers were right; mean answer length; how many puzzles had mixed results (only those train); the loss and gradient
+norm; and the minutes spent sampling (with tokens per second) and training.
 
 ## What gets written
 
@@ -116,15 +121,18 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 |---|---|---|
 | `--steps` | 0 (until stopped) | |
 | `--puzzles-per-step`, `--group-size` | 16, 8 | 128 answers per step |
-| `--max-new-tokens` | 4096 | longer answers are cut off and count as no answer; the benchmark allows 7,168 |
+| `--max-new-tokens` | 4096 | the reasoning budget; the benchmark allows 7,168 |
+| `--answer-tokens` | 384 | room for the forced reply when the budget runs out; 0 turns forcing off (such answers then count as no answer) |
+| `--forced-penalty` | 0.3 | subtracted from a forced answer's reward |
 | `--lr` | 1e-5 | LoRA rank 32, alpha 64 |
-| `--temperature` | 1.0 | sampling during training; scoring uses the benchmark's 0.6 |
+| `--temperature`, `--top-p`, `--top-k` | 0.6, 0.95, 20 | the benchmark's sampling settings; at 1.0 / 1.0 / none the model was right on 0.8% of answers instead of about 10%, so few groups had anything to teach. The trainer's log-probabilities use the same temperature |
 | `--advantage` | `rank` | `rank`: the Grad-OT writeup's quantile ranks; `grpo`: (reward - mean) / std |
 | `--kl-coef` | 0 | the writeup used 0.015; costs one more forward pass per answer |
-| `--vllm-memory` | 0.55 | share of the 5070 Ti that vLLM takes while sampling |
+| `--vllm-memory` | all free memory less 1.5 GB | share of the 5070 Ti that vLLM takes while sampling; memory the display uses is left alone |
+| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size, so about twice as many are sampled at once |
 | `--model` | `EastonS/qwen3-1.7b-conlang` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B` |
 
-If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.45) or `--max-new-tokens`, or add `--enforce-eager`.
+If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.7) or `--max-new-tokens`, or add `--enforce-eager`.
 
 ## How Grad-OT is used here
 
