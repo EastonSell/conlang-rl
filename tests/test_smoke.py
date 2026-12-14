@@ -514,3 +514,65 @@ def test_shaping_weight_and_correct_mixed_groups(tiny_model, tmp_path, monkeypat
     m = metrics[0]
     assert "correct_mixed_groups" in m
     assert 0 <= m["correct_mixed_groups"] <= m["informative_groups"] <= m["groups"]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grad_checkpointing_parity_fp32_and_bf16(tiny_model, dtype):
+    from conlang_rl.policy import Policy
+
+    torch.manual_seed(123)
+    p_on = Policy(str(tiny_model), "cpu", dtype, grad_checkpointing=True, sketch_layers=2, temperature=0.6)
+    torch.manual_seed(123)
+    p_off = Policy(str(tiny_model), "cpu", dtype, grad_checkpointing=False, sketch_layers=2, temperature=0.6)
+    for a, b in zip(p_on.params, p_off.params):
+        b.data.copy_(a.data)
+
+    prompt = p_on.chat_ids("Translate this sentence. " * 6)
+    comp = torch.randint(10, 1000, (200,)).tolist()
+    ids = torch.tensor(prompt + comp)
+    n = len(prompt)
+    lp_on = p_on.completion_logprobs(ids, n)
+    lp_off = p_off.completion_logprobs(ids, n)
+    assert torch.allclose(lp_on, lp_off, atol=1e-5)
+
+
+def test_no_grad_checkpointing_memory_guard():
+    from types import SimpleNamespace
+    from conlang_rl.policy import estimate_uncheckpointed_activation_gib
+    from conlang_rl.train import _check_uncheckpointed_vram
+
+    cfg = SimpleNamespace(num_hidden_layers=28, hidden_size=2048, intermediate_size=6144)
+    est = estimate_uncheckpointed_activation_gib(cfg, 4000, torch.bfloat16)
+    assert 10.0 <= est <= 13.5
+    with pytest.raises(SystemExit, match="--no-grad-checkpointing needs an estimated"):
+        _check_uncheckpointed_vram(cfg, 4000, torch.bfloat16, int(10.0 * 2**30))
+    _check_uncheckpointed_vram(cfg, 4000, torch.bfloat16, int(16.0 * 2**30))
+
+
+def test_non_finite_loss_stops_run_preserving_last_checkpoint(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+    from conlang_rl.policy import Policy
+
+    rng = random.Random(2)
+    monkeypatch.setattr(train, "grade_sample", lambda text, ans: Grade(rng.random() < 0.5, True, True, "x"))
+
+    orig_lp = Policy.completion_logprobs
+    calls = {"n": 0}
+
+    def nan_on_step2(self, ids, n_prompt):
+        out = orig_lp(self, ids, n_prompt)
+        calls["n"] += 1
+        if calls["n"] >= 10:  # step 1 has 8 items max; step 2 triggers NaN
+            return out * float("nan")
+        return out
+
+    monkeypatch.setattr(Policy, "completion_logprobs", nan_on_step2)
+    out = tmp_path / "nan_run"
+    with pytest.raises(SystemExit, match="non-finite loss"):
+        train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                    "--steps", "3", "--puzzles-per-step", "2", "--group-size", "4", "--max-new-tokens", "6",
+                    "--answer-tokens", "0", "--save-every", "1", "--ot-layers", "2"])
+    assert (out / "checkpoints" / "step_1" / "state.json").exists()
+    assert not (out / "checkpoints" / "step_2").exists()
+    assert not (out / ".train.lock").exists()

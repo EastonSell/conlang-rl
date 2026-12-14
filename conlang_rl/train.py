@@ -75,7 +75,7 @@ def parse_args(argv=None):
     ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")
     ap.add_argument("--vllm-quantization", default=None, help="(experimental) vLLM quantization (e.g. fp8 or bitsandbytes for larger models)")
     ap.add_argument("--no-vllm-sleep", action="store_true", help="keep vLLM's memory while training (needs a lower --vllm-memory)")
-    ap.add_argument("--no-grad-checkpointing", action="store_true", help="disable activation checkpointing for faster training when VRAM allows")
+    ap.add_argument("--no-grad-checkpointing", action="store_true", help="(experimental) disable activation checkpointing for faster training when VRAM allows; refused if estimated activations exceed free VRAM")
     ap.add_argument("--no-thinking", action="store_true", help="disable thinking mode in chat template")
     ap.add_argument("--load-in-4bit", action="store_true", help="(experimental) load base model in 4-bit NF4 QLoRA (needs bitsandbytes and matching --vllm-quantization)")
     ap.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs in vLLM: less memory, slower")
@@ -108,6 +108,20 @@ def reward_parts(g, no_answer_reward: float, forced: bool = False, forced_penalt
     if not g.answered:
         return 0.0, no_answer_reward
     return (1.0 if g.correct else 0.0), (-forced_penalty if forced else 0.0)
+
+
+def _check_uncheckpointed_vram(config, max_model_len: int, dtype, free_bytes: int, reserve_gib: float = 1.5) -> None:
+    from .policy import estimate_uncheckpointed_activation_gib
+
+    need_gib = estimate_uncheckpointed_activation_gib(config, max_model_len, dtype)
+    avail_gib = max(0.0, free_bytes / 2**30 - reserve_gib)
+    if need_gib > avail_gib:
+        raise SystemExit(
+            f"--no-grad-checkpointing needs an estimated {need_gib:.1f} GiB for activations at "
+            f"--max-model-len {max_model_len}, but only {avail_gib:.1f} GiB is available after loading the model "
+            f"({free_bytes / 2**30:.1f} GiB free, {reserve_gib:.1f} GiB headroom). "
+            "Lower --max-new-tokens/--max-model-len or drop --no-grad-checkpointing."
+        )
 
 
 def vllm_memory_share(reserve_gib: float = 1.5) -> float:
@@ -320,7 +334,7 @@ def _run_main(args, out: Path) -> None:
 
     from .advantages import advantages, split_advantages
     from .grad_ot import scores as ot_scores
-    from .policy import Policy
+    from .policy import Policy, estimate_uncheckpointed_activation_gib
     from .puzzles import PuzzleStream, bucket_name
     from .rollout import FORCE_TEXT, HFEngine, VLLMEngine
 
@@ -385,6 +399,8 @@ def _run_main(args, out: Path) -> None:
                     grad_checkpointing=not args.no_grad_checkpointing, logit_chunk=args.logit_chunk,
                     sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature,
                     enable_thinking=not args.no_thinking, load_in_4bit=args.load_in_4bit)
+    if args.no_grad_checkpointing and args.device == "cuda":
+        _check_uncheckpointed_vram(policy.model.config, args.max_model_len, dtype, torch.cuda.mem_get_info()[0])
     if engine is None:
         engine = HFEngine(policy, batch_size=args.hf_batch_size)
     free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep and not args.load_in_4bit
@@ -512,6 +528,11 @@ def _run_main(args, out: Path) -> None:
             ) if items else {"stepped": False}
             del items
             t_train = time.time() - t2
+            if upd.get("non_finite_loss"):
+                raise SystemExit(
+                    f"Stopping at step {step}: non-finite loss ({upd.get('pg_loss')}); "
+                    "optimizer step skipped and last good checkpoint preserved."
+                )
 
             step += 1
             adapter_dir = out / "adapters" / f"step_{step}"

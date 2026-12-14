@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import torch
 from torch.utils.checkpoint import checkpoint
 
@@ -49,6 +50,17 @@ def _find_decoder_and_layers(inner):
         if getattr(getattr(obj, "config", None), "final_logit_softcapping", None):
             raise ValueError("Models with final_logit_softcapping are not supported (log-probabilities use lm_head.weight only)")
     return decoder, list(layers), lm_head
+
+
+def estimate_uncheckpointed_activation_gib(config, seq_len: int, dtype: torch.dtype) -> float:
+    """Rough peak activation VRAM (GiB) for one uncheckpointed backward pass at `seq_len`."""
+    cfg = getattr(config, "text_config", config)
+    n_layers = int(getattr(cfg, "num_hidden_layers", 0) or 0)
+    hidden = int(getattr(cfg, "hidden_size", 0) or 0)
+    inter = int(getattr(cfg, "intermediate_size", 4 * hidden) or (4 * hidden))
+    elem_bytes = torch.tensor([], dtype=dtype).element_size()
+    bytes_est = n_layers * seq_len * (14 * hidden + 4.5 * inter) * elem_bytes
+    return round(bytes_est / 2**30, 2)
 
 
 class Policy:
@@ -307,6 +319,18 @@ class Policy:
                         kl = (k3 if mask is None else k3 * mask).sum() / mb_tokens
                         kl_sum += float(kl.detach())
                         loss = loss + kl_coef * kl
+                    loss_val = float(loss.detach())
+                    if not math.isfinite(loss_val):
+                        self.opt.zero_grad(set_to_none=True)
+                        return {
+                            "pg_loss": loss_val,
+                            "kl": kl_sum,
+                            "grad_norm": float("nan"),
+                            "stepped": False,
+                            "non_finite_loss": True,
+                            "lr": self.sched.get_last_lr()[0],
+                            "mean_nll": round(nll_sum / max(1.0, tok_total), 4),
+                        }
                     (self.scaler.scale(loss) if self.scaler else loss).backward()
                     del logp, loss
                 gn, stepped = self._step_optimizer(max_grad_norm)
@@ -322,6 +346,8 @@ class Policy:
             "lr": self.sched.get_last_lr()[0],
             "mean_nll": round(nll_sum / max(1.0, tok_total), 4),
         }
+        if not (math.isfinite(pg_sum) and math.isfinite(kl_sum)):
+            out["non_finite_loss"] = True
         if use_clip:
             out["clip_frac"] = round(clip_num / max(1.0, tok_total), 4)
             out["approx_kl"] = round(approx_kl_sum / max(1.0, tok_total), 6)
