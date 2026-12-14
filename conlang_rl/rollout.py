@@ -139,6 +139,10 @@ def _client_is_dead(client) -> bool:
     return bool(getattr(res, "engine_dead", False) or getattr(client, "engine_dead", False))
 
 
+class EngineDeadError(RuntimeError):
+    """Raised when the vLLM engine core process dies during sampling."""
+
+
 @contextlib.contextmanager
 def _block_sigint():
     """Block SIGINT while spawning vLLM's EngineCore so it inherits the mask and survives terminal Ctrl+C."""
@@ -160,13 +164,13 @@ def _watch_dead_engine(client, poll: float = 0.25):
         yield
         return
     if _client_is_dead(client):
-        raise RuntimeError("vLLM engine core is already dead")
+        raise EngineDeadError("vLLM engine core is already dead")
     done = threading.Event()
 
     def _watch():
         while not done.wait(poll):
             if _client_is_dead(client):
-                q.put_nowait(RuntimeError("vLLM engine core exited unexpectedly"))
+                q.put_nowait(EngineDeadError("vLLM engine core exited unexpectedly"))
                 return
 
     t = threading.Thread(target=_watch, daemon=True, name="vllm-dead-watcher")

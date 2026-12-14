@@ -583,7 +583,7 @@ def test_dead_engine_watcher_unblocks_blocked_generate():
     import threading
     import time
     from types import SimpleNamespace
-    from conlang_rl.rollout import _watch_dead_engine
+    from conlang_rl.rollout import EngineDeadError, _watch_dead_engine
 
     client = SimpleNamespace(outputs_queue=queue.Queue(), resources=SimpleNamespace(engine_dead=False))
 
@@ -594,7 +594,7 @@ def test_dead_engine_watcher_unblocks_blocked_generate():
     timer.start()
     t0 = time.monotonic()
     try:
-        with pytest.raises(RuntimeError, match="engine core exited unexpectedly"):
+        with pytest.raises(EngineDeadError, match="engine core exited unexpectedly"):
             with _watch_dead_engine(client, poll=0.05):
                 item = client.outputs_queue.get(timeout=5.0)
                 if isinstance(item, Exception):
@@ -607,7 +607,7 @@ def test_dead_engine_watcher_unblocks_blocked_generate():
 def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_path, monkeypatch):
     import signal
     from conlang_rl import train
-    from conlang_rl.rollout import HFEngine
+    from conlang_rl.rollout import EngineDeadError, HFEngine
 
     orig_generate = HFEngine.generate
 
@@ -618,7 +618,7 @@ def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_p
         calls_a["n"] += 1
         if calls_a["n"] == 2:
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-            raise RuntimeError("vLLM engine core exited unexpectedly")
+            raise EngineDeadError("vLLM engine core exited unexpectedly")
         return orig_generate(self, *a, **kw)
 
     monkeypatch.setattr(HFEngine, "generate", stop_then_dead)
@@ -635,7 +635,7 @@ def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_p
     def unexpected_dead(self, *a, **kw):
         calls_b["n"] += 1
         if calls_b["n"] == 2:
-            raise RuntimeError("vLLM engine core exited unexpectedly")
+            raise EngineDeadError("vLLM engine core exited unexpectedly")
         return orig_generate(self, *a, **kw)
 
     monkeypatch.setattr(HFEngine, "generate", unexpected_dead)
@@ -646,6 +646,16 @@ def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_p
                     "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
     assert json.loads((out_b / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_b / ".train.lock").exists()
+
+    # (c) Unrelated RuntimeError mentioning "engine core" is NOT swallowed as EngineDeadError
+    def unrelated_err(self, *a, **kw):
+        raise RuntimeError("unrelated engine core string")
+
+    monkeypatch.setattr(HFEngine, "generate", unrelated_err)
+    with pytest.raises(RuntimeError, match="unrelated engine core string"):
+        train.main(["--model", str(tiny_model), "--out", str(tmp_path / "unrelated"), "--engine", "hf", "--device", "cpu",
+                    "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                    "--answer-tokens", "0", "--ot-layers", "2"])
 
 
 def test_block_sigint_restores_mask():

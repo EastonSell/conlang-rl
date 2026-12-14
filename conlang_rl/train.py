@@ -336,7 +336,7 @@ def _run_main(args, out: Path) -> None:
     from .grad_ot import scores as ot_scores
     from .policy import Policy, estimate_uncheckpointed_activation_gib
     from .puzzles import PuzzleStream, bucket_name
-    from .rollout import FORCE_TEXT, HFEngine, VLLMEngine
+    from .rollout import FORCE_TEXT, EngineDeadError, HFEngine, VLLMEngine
 
     torch.manual_seed(args.seed)
     if args.device == "cuda":
@@ -457,7 +457,7 @@ def _run_main(args, out: Path) -> None:
                                          top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
             except BaseException as exc:
                 is_user_stop = stop_requested or isinstance(exc, KeyboardInterrupt)
-                is_engine_dead = type(exc).__name__ == "EngineDeadError" or "engine core" in str(exc).lower()
+                is_engine_dead = isinstance(exc, EngineDeadError) or type(exc).__name__ == "EngineDeadError"
                 if is_user_stop or is_engine_dead:
                     if step > last_saved_step and step > 0:
                         stream.load_state_dict(prev_stream_state)
