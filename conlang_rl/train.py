@@ -330,6 +330,8 @@ def main(argv=None) -> None:
         raise SystemExit(f"--bucket-floor must be >= 0, got {args.bucket_floor}")
     if args.shaping_advantage is not None and args.shaping_weight is None:
         raise SystemExit("--shaping-advantage requires --shaping-weight")
+    if args.save_every < 0:
+        raise SystemExit(f"--save-every must be >= 0, got {args.save_every}")
     out = Path(args.out)
     lock_path = _acquire_run_lock(out)
     try:
@@ -392,96 +394,98 @@ def _run_main(args, out: Path) -> None:
         shutil.rmtree(old_ck, ignore_errors=True)
 
     engine = None
-    kv_label = "hf"
-    if args.engine == "vllm":
-        sleep = not args.no_vllm_sleep
-        trainer_offloads = sleep and not args.load_in_4bit
-        mem = args.vllm_memory or (vllm_memory_share() if trainer_offloads else 0.40)
-        print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
-        kv = args.kv_cache_dtype or ("fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "auto")
-        kv_label = kv
-        try:
-            engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
-                                seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=kv,
-                                stop_loops=not args.no_stop_loops, quantization=args.vllm_quantization)
-        except Exception:
-            if kv.startswith("fp8"):
-                print("vLLM failed to start with the fp8 KV cache; run again with --kv-cache-dtype auto", flush=True)
-            raise
-        engine.sleep()  # the trainer loads next, into the memory vLLM gives back
-    policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
-                    warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
-                    grad_checkpointing=not args.no_grad_checkpointing, logit_chunk=args.logit_chunk,
-                    sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature,
-                    enable_thinking=not args.no_thinking, load_in_4bit=args.load_in_4bit)
-    if args.no_grad_checkpointing and args.device == "cuda":
-        _check_uncheckpointed_vram(policy.model.config, args.max_model_len, dtype, torch.cuda.mem_get_info()[0])
-    if engine is None:
-        engine = HFEngine(policy, batch_size=args.hf_batch_size)
-    free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep and not args.load_in_4bit
-    force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if (args.answer_tokens and not args.no_thinking) else None
-    prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None
-    stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, floor=args.bucket_floor,
-                          rng_seed=args.seed, prior=prior)
-    step = 0
-    if resume:
-        policy.load_state_dict(torch.load(resume / "optimizer.pt", map_location=policy.device, weights_only=False))
-        stream.load_state_dict(state["stream"])
-        step = state["step"]
-        engine.set_adapter(resume / "adapter", step)
-        print(f"Resumed from {resume} at step {step}")
-
-    eval_puzzles = load_eval_puzzles(args.eval_limit) if args.eval_every > 0 else None
-
-    stop_requested = False
-    saving_checkpoint = False
+    metrics_f = None
+    samples_f = None
     prev_handlers: dict[int, object] = {}
-
-    def _save_ckpt(s: int) -> Path:
-        nonlocal saving_checkpoint
-        saving_checkpoint = True
-        try:
-            return save_checkpoint(out, s, policy, stream, args.keep_checkpoints)
-        finally:
-            saving_checkpoint = False
-
-    def _on_signal(signum, _frame):
-        nonlocal stop_requested
-        if stop_requested and not saving_checkpoint:
-            raise KeyboardInterrupt
-        stop_requested = True
-        print(
-            "\nStop requested: saving checkpoint and exiting cleanly (finishing the current step if the sampler stays "
-            "alive, otherwise saving the last completed step; press Ctrl+C again to stop immediately).",
-            flush=True,
-        )
-
-    for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            try:
-                prev_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _on_signal)
-            except (ValueError, OSError):
-                pass
-
-    metrics_f = open(out / "metrics.jsonl", "a", encoding="utf-8")
-    samples_f = open(out / "samples.jsonl", "a", encoding="utf-8")
-    recent_adapters: list[Path] = []
-    print(f"{args.method}: {args.puzzles_per_step} puzzles x {args.group_size} answers per step, up to {args.max_new_tokens:,} new tokens, model {args.model}")
-
-    last_saved_step = step
+    kv_label = "hf"
     try:
+        if args.engine == "vllm":
+            sleep = not args.no_vllm_sleep
+            trainer_offloads = sleep and not args.load_in_4bit
+            mem = args.vllm_memory or (vllm_memory_share() if trainer_offloads else 0.40)
+            print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
+            kv = args.kv_cache_dtype or ("fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "auto")
+            kv_label = kv
+            try:
+                engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
+                                    seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=kv,
+                                    stop_loops=not args.no_stop_loops, quantization=args.vllm_quantization)
+            except Exception:
+                if kv.startswith("fp8"):
+                    print("vLLM failed to start with the fp8 KV cache; run again with --kv-cache-dtype auto", flush=True)
+                raise
+            engine.sleep()  # the trainer loads next, into the memory vLLM gives back
+        policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
+                        warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
+                        grad_checkpointing=not args.no_grad_checkpointing, logit_chunk=args.logit_chunk,
+                        sketch_layers=args.ot_layers, sketch_modules=args.ot_modules, temperature=args.temperature,
+                        enable_thinking=not args.no_thinking, load_in_4bit=args.load_in_4bit)
+        if args.no_grad_checkpointing and args.device == "cuda":
+            _check_uncheckpointed_vram(policy.model.config, args.max_model_len, dtype, torch.cuda.mem_get_info()[0])
+        if engine is None:
+            engine = HFEngine(policy, batch_size=args.hf_batch_size)
+        free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep and not args.load_in_4bit
+        force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if (args.answer_tokens and not args.no_thinking) else None
+        prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None
+        stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, floor=args.bucket_floor,
+                              rng_seed=args.seed, prior=prior)
+        step = 0
+        if resume:
+            policy.load_state_dict(torch.load(resume / "optimizer.pt", map_location=policy.device, weights_only=False))
+            stream.load_state_dict(state["stream"])
+            step = state["step"]
+            engine.set_adapter(resume / "adapter", step)
+            print(f"Resumed from {resume} at step {step}")
+
+        eval_puzzles = load_eval_puzzles(args.eval_limit) if args.eval_every > 0 else None
+
+        stop_requested = False
+        saving_checkpoint = False
+
+        def _save_ckpt(s: int) -> Path:
+            nonlocal saving_checkpoint
+            saving_checkpoint = True
+            try:
+                return save_checkpoint(out, s, policy, stream, args.keep_checkpoints)
+            finally:
+                saving_checkpoint = False
+
+        def _on_signal(signum, _frame):
+            nonlocal stop_requested
+            if stop_requested and not saving_checkpoint:
+                raise KeyboardInterrupt
+            stop_requested = True
+            print(
+                "\nStop requested: saving checkpoint and exiting cleanly (finishing the current step if the sampler stays "
+                "alive, otherwise saving the last completed step; press Ctrl+C again to stop immediately).",
+                flush=True,
+            )
+
+        for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _on_signal)
+                except (ValueError, OSError):
+                    pass
+
+        metrics_f = open(out / "metrics.jsonl", "a", encoding="utf-8")
+        samples_f = open(out / "samples.jsonl", "a", encoding="utf-8")
+        recent_adapters: list[Path] = []
+        print(f"{args.method}: {args.puzzles_per_step} puzzles x {args.group_size} answers per step, up to {args.max_new_tokens:,} new tokens, model {args.model}")
+
+        last_saved_step = step
         if args.eval_every > 0 and step == 0 and not (out / "eval_inline" / "step_0.json").exists():
             run_inline_eval(out, 0, args, policy, engine, free_gpu, eval_puzzles, kv_label=kv_label)
         while not stop_requested and (args.steps == 0 or step < args.steps):
             t0 = time.time()
             prev_stream_state = stream.state_dict()
-            puzzles = stream.sample(args.puzzles_per_step)
-            prompt_ids = [policy.chat_ids(p["prompt"]) for p in puzzles]
-            if free_gpu:
-                policy.offload()
             try:
+                puzzles = stream.sample(args.puzzles_per_step)
+                prompt_ids = [policy.chat_ids(p["prompt"]) for p in puzzles]
+                if free_gpu:
+                    policy.offload()
                 groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
                                          top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
                 engine.sleep()
@@ -567,7 +571,7 @@ def _run_main(args, out: Path) -> None:
             t_train = time.time() - t2
             if upd.get("non_finite_loss"):
                 raise SystemExit(
-                    f"Stopping at step {step}: non-finite loss ({upd.get('pg_loss')}); "
+                    f"Stopping at step {step + 1}: non-finite loss ({upd.get('pg_loss')}); "
                     "optimizer step skipped and last good checkpoint preserved."
                 )
 
@@ -641,7 +645,7 @@ def _run_main(args, out: Path) -> None:
                 samples_f.flush()
 
             saved_this_step = False
-            if step % args.save_every == 0 or (args.steps and step == args.steps) or stop_requested:
+            if (args.save_every > 0 and step % args.save_every == 0) or (args.steps and step == args.steps) or stop_requested:
                 ck = _save_ckpt(step)
                 last_saved_step = step
                 print(f"saved checkpoint {ck}", flush=True)
@@ -662,9 +666,12 @@ def _run_main(args, out: Path) -> None:
                 signal.signal(sig, h)
             except (ValueError, OSError):
                 pass
-        metrics_f.close()
-        samples_f.close()
-        engine.close()
+        if metrics_f is not None:
+            metrics_f.close()
+        if samples_f is not None:
+            samples_f.close()
+        if engine is not None:
+            engine.close()
 
 
 if __name__ == "__main__":

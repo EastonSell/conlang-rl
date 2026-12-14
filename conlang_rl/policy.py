@@ -335,11 +335,12 @@ class Policy:
                 grad_norms.append(gn)
                 any_stepped = any_stepped or stepped
 
+        n_steps = max(1, len(grad_norms))
         self.sched.step()
         out = {
-            "pg_loss": pg_sum / ppo_epochs,
-            "kl": kl_sum / ppo_epochs,
-            "grad_norm": sum(grad_norms) / max(1, len(grad_norms)),
+            "pg_loss": pg_sum / n_steps,
+            "kl": kl_sum / n_steps,
+            "grad_norm": sum(grad_norms) / n_steps,
             "stepped": any_stepped,
             "lr": self.sched.get_last_lr()[0],
             "mean_nll": round(nll_sum / max(1.0, tok_total), 4),

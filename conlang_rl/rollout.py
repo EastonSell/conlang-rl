@@ -252,7 +252,12 @@ class VLLMEngine(Engine):
             client = self._engine_client()
             if client is not None and hasattr(client, "shutdown"):
                 try:
-                    client.shutdown()
+                    client.shutdown(timeout=5.0)
+                except TypeError:
+                    try:
+                        client.shutdown()
+                    except Exception:  # noqa: BLE001
+                        pass
                 except Exception:  # noqa: BLE001
                     pass
             del self.llm

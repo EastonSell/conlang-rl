@@ -581,7 +581,7 @@ def test_non_finite_loss_stops_run_preserving_last_checkpoint(tiny_model, tmp_pa
 
     monkeypatch.setattr(Policy, "completion_logprobs", nan_on_step2)
     out = tmp_path / "nan_run"
-    with pytest.raises(SystemExit, match="non-finite loss"):
+    with pytest.raises(SystemExit, match="Stopping at step 2: non-finite loss"):
         train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
                     "--steps", "3", "--puzzles-per-step", "2", "--group-size", "4", "--max-new-tokens", "6",
                     "--answer-tokens", "0", "--save-every", "1", "--ot-layers", "2"])
@@ -862,3 +862,112 @@ def test_shaping_advantage_cli_and_smoke(tiny_model, tmp_path, monkeypatch):
     assert cfg["shaping_advantage"] == "centered"
     m = json.loads((out / "metrics.jsonl").read_text().strip())
     assert m["informative_groups"] == 2 and m["correct_mixed_groups"] == 0
+
+
+def test_minibatch_pg_loss_and_kl_not_inflated(tiny_model):
+    from conlang_rl.policy import Policy
+
+    torch.manual_seed(0)
+    pol_ep = Policy(str(tiny_model), "cpu", torch.float32, lr=0.0, sketch_layers=2)
+    with torch.no_grad():
+        for n, p in pol_ep.model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.05)  # non-zero adapter so KL > 0
+    pol_mb = Policy(str(tiny_model), "cpu", torch.float32, lr=0.0, sketch_layers=2)
+    pol_mb.model.load_state_dict(pol_ep.model.state_dict())
+
+    ids1 = torch.tensor(pol_ep.chat_ids("p1") + [11, 22, 33, 44])
+    ids2 = torch.tensor(pol_ep.chat_ids("p2") + [55, 66, 77, 88])
+    n1, n2 = len(ids1) - 4, len(ids2) - 4
+    items = [(ids1, n1, 1.0, None), (ids2, n2, 1.0, None)]
+
+    out_ep = pol_ep.update(items, kl_coef=0.1, ppo_epochs=2, mini_batches=1)
+    out_mb = pol_mb.update(items, kl_coef=0.1, ppo_epochs=1, mini_batches=2)
+    assert out_ep["pg_loss"] == pytest.approx(-1.0, abs=1e-5)
+    assert out_mb["pg_loss"] == pytest.approx(-1.0, abs=1e-5)
+    assert out_ep["kl"] > 0.0
+    assert out_mb["kl"] == pytest.approx(out_ep["kl"], rel=1e-4, abs=1e-6)
+
+
+def test_startup_failure_closes_vllm_engine_and_bounded_shutdown(tiny_model, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from conlang_rl import rollout, train
+
+    calls = []
+
+    class FakeTimeoutClient:
+        def shutdown(self, timeout=None):
+            calls.append(("timeout", timeout))
+
+    class FakeNoTimeoutClient:
+        def shutdown(self):
+            calls.append(("legacy", None))
+
+    eng1 = object.__new__(rollout.VLLMEngine)
+    eng1.llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=FakeTimeoutClient()))
+    eng1.close()
+    assert calls[0] == ("timeout", 5.0)
+
+    eng2 = object.__new__(rollout.VLLMEngine)
+    eng2.llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=FakeNoTimeoutClient()))
+    eng2.close()
+    assert calls[1] == ("legacy", None)
+
+    closed = {"n": 0}
+
+    class FakeVLLM:
+        frees_trainer_memory = False
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def sleep(self):
+            pass
+
+        def close(self):
+            closed["n"] += 1
+
+    monkeypatch.setattr(rollout, "VLLMEngine", FakeVLLM)
+    monkeypatch.setattr("conlang_rl.policy.Policy.__init__", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom init")))
+    out = tmp_path / "startup_fail"
+    with pytest.raises(RuntimeError, match="boom init"):
+        train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "vllm",
+                    "--vllm-memory", "0.5", "--kv-cache-dtype", "auto", "--device", "cpu", "--steps", "1"])
+    assert closed["n"] == 1
+    assert not (out / ".train.lock").exists()
+
+
+def test_stop_during_sample_and_save_every_zero(tiny_model, tmp_path, monkeypatch):
+    import signal
+    from conlang_rl import train
+    from conlang_rl.puzzles import PuzzleStream
+
+    orig_sample = PuzzleStream.sample
+    calls = {"n": 0}
+
+    def stop_on_step2_sample(self, n):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            sig_fn = signal.getsignal(signal.SIGINT)
+            sig_fn(signal.SIGINT, None)
+            sig_fn(signal.SIGINT, None)
+        return orig_sample(self, n)
+
+    monkeypatch.setattr(PuzzleStream, "sample", stop_on_step2_sample)
+    out_stop = tmp_path / "stop_sample"
+    train.main(["--model", str(tiny_model), "--out", str(out_stop), "--engine", "hf", "--device", "cpu",
+                "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+    assert json.loads((out_stop / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
+    assert not (out_stop / ".train.lock").exists()
+
+    monkeypatch.undo()
+    with pytest.raises(SystemExit, match="--save-every"):
+        train.main(["--out", str(tmp_path / "bad_save_every"), "--save-every", "-1"])
+
+    out_zero = tmp_path / "save_every_zero"
+    train.main(["--model", str(tiny_model), "--out", str(out_zero), "--engine", "hf", "--device", "cpu",
+                "--steps", "2", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--save-every", "0", "--ot-layers", "2"])
+    assert not (out_zero / "checkpoints" / "step_1").exists()
+    assert (out_zero / "checkpoints" / "step_2" / "state.json").exists()
