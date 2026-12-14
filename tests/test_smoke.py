@@ -240,3 +240,24 @@ def test_sketch_without_checkpointing_matches_baseline(tiny_model):
     u_masked = pol_gc.sketch(ids, n, dim=64, seed=7, mask=mask)
     u_short = pol_gc.sketch(ids[:-3], n, dim=64, seed=7)
     assert float(u_masked @ u_short) > 0.9999
+
+
+def test_inline_eval(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+
+    fake_bench = [
+        {"puzzle_id": "b1", "mode": "grammar", "script": "latin", "direction": "to_english", "prompt": "p1", "answers": ["a1"]},
+        {"puzzle_id": "b2", "mode": "olympiad", "script": "hebrew", "direction": "to_language", "prompt": "p2", "answers": ["a2"]},
+    ]
+    monkeypatch.setattr(train, "load_eval_puzzles", lambda limit: fake_bench)
+    monkeypatch.setattr(train, "grade_sample", lambda text, ans: Grade(correct=True, answered=True, closed=True, predicted=ans[0]))
+
+    out = tmp_path / "run_eval"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--eval-every", "1", "--eval-limit", "2", "--eval-max-tokens", "6", "--ot-layers", "2"])
+    assert (out / "eval" / "step_0.json").exists()
+    assert (out / "eval" / "step_1.json").exists()
+    s1 = json.loads((out / "eval" / "step_1.json").read_text())
+    assert s1["accuracy"] == 1.0 and s1["puzzles"] == 2 and s1["inline"] is True

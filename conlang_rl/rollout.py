@@ -118,6 +118,11 @@ class Engine:
                     s.text = s.text + FORCE_TEXT + t
         return groups
 
+    def generate_eval(self, prompt_ids: list[list[int]], *, temperature: float, top_p: float, top_k: int,
+                      max_tokens: int, n: int = 1, use_lora: bool = True) -> list[list[Sample]]:
+        return [[Sample(list(ids), list(c), t, f) for c, t, f in outs]
+                for ids, outs in zip(prompt_ids, self._sample(prompt_ids, n, temperature, top_p, max_tokens, top_k))]
+
 
 def vllm_dtype() -> str:
     """bf16 where the GPU has it (RTX 30 series and newer), fp16 otherwise (RTX 20 series, T4)."""
@@ -188,6 +193,17 @@ class VLLMEngine(Engine):
         params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens, **extra)
         outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, lora_request=self.lora, use_tqdm=False)
         return [[(list(c.token_ids), c.text, _finish(c)) for c in o.outputs] for o in outs]
+
+    def generate_eval(self, prompt_ids: list[list[int]], *, temperature: float, top_p: float, top_k: int,
+                      max_tokens: int, n: int = 1, use_lora: bool = True) -> list[list[Sample]]:
+        from vllm import SamplingParams
+
+        self.wake()
+        params = SamplingParams(n=n, temperature=temperature, top_p=top_p, top_k=top_k or -1, max_tokens=max_tokens)
+        outs = self.llm.generate([{"prompt_token_ids": ids} for ids in prompt_ids], params,
+                                 lora_request=self.lora if use_lora else None, use_tqdm=True)
+        return [[Sample(list(ids), list(c.token_ids), c.text, _finish(c)) for c in o.outputs]
+                for o, ids in zip(outs, prompt_ids)]
 
 
 def _finish(c) -> str:

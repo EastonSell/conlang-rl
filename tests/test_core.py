@@ -124,6 +124,26 @@ def test_benchmark_puzzles_are_all_held_out_typologies():
         assert ("free" if t["free_order"] else t["order"], t["case"]) in gen.HELD_OUT
 
 
+def test_stratified_benchmark_sample():
+    from conlang_rl.puzzles import BUCKETS, stratified_benchmark_sample
+
+    synthetic = []
+    idx = 0
+    for m, s, d in BUCKETS:
+        n_cell = 30 if s == "latin" else 15
+        for _ in range(n_cell):
+            synthetic.append({"puzzle_id": f"p{idx}", "mode": m, "script": s, "direction": d})
+            idx += 1
+    sub = stratified_benchmark_sample(synthetic, 60)
+    assert len(sub) == 60
+    assert len({p["puzzle_id"] for p in sub}) == 60
+    cells = {(p["mode"], p["script"], p["direction"]) for p in sub}
+    assert len(cells) == len(BUCKETS)
+    assert sum(1 for p in sub if p["script"] == "latin") == 28
+    assert sum(1 for p in sub if p["script"] == "hebrew") == 16
+    assert sum(1 for p in sub if p["script"] == "arabic") == 16
+
+
 def test_prior_leans_toward_solvable_buckets():
     from conlang_rl.train import DEFAULT_MODEL_PASS_RATE
 

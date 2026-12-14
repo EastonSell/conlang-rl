@@ -69,6 +69,9 @@ def parse_args(argv=None):
     ap.add_argument("--logit-chunk", type=int, default=512)
     ap.add_argument("--save-every", type=int, default=10)
     ap.add_argument("--keep-checkpoints", type=int, default=0, help="keep only the newest N checkpoints (0: keep all)")
+    ap.add_argument("--eval-every", type=int, default=0, help="run inline benchmark evaluation every N steps reusing the rollout engine (0: off)")
+    ap.add_argument("--eval-limit", type=int, default=60, help="stratified benchmark puzzles for inline --eval-every (0: all 240)")
+    ap.add_argument("--eval-max-tokens", type=int, default=4096, help="max tokens for inline evaluation")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-resume", action="store_true", help="start over even if the run folder has checkpoints")
     return ap.parse_args(argv)
@@ -103,6 +106,63 @@ def latest_checkpoint(out: Path):
 
 def fmt_min(seconds: float) -> str:
     return f"{seconds / 60:.1f}m"
+
+
+def load_eval_puzzles(limit: int) -> list[dict]:
+    from .puzzles import benchmark_puzzles, stratified_benchmark_sample
+
+    return stratified_benchmark_sample(benchmark_puzzles(), limit)
+
+
+def run_inline_eval(out: Path, step: int, args, policy, engine, free_gpu: bool, eval_puzzles: list[dict]) -> dict:
+    from .evaluate import summarize
+
+    eval_dir = out / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    prompt_ids = [policy.chat_ids(p["prompt"]) for p in eval_puzzles]
+    if free_gpu:
+        policy.offload()
+    t = time.time()
+    groups = engine.generate_eval(
+        prompt_ids,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        max_tokens=args.eval_max_tokens,
+        n=1,
+        use_lora=(step > 0),
+    )
+    engine.sleep()
+    if free_gpu:
+        policy.onload()
+    graded = []
+    for p, samples in zip(eval_puzzles, groups):
+        for k, s in enumerate(samples):
+            g = grade_sample(s.text, p["answers"])
+            graded.append({
+                "puzzle_id": p["puzzle_id"],
+                "sample": k,
+                "mode": p["mode"],
+                "script": p["script"],
+                "direction": p["direction"],
+                "correct": g.correct,
+                "answered": g.answered,
+                "closed": g.closed,
+                "predicted": g.predicted,
+                "reference": p["answers"][0],
+                "output_tokens": len(s.completion_ids),
+                "finish_reason": s.finish_reason,
+                "text": s.text,
+            })
+    summary = summarize(graded) | {"step": step, "inline": True, "minutes": round((time.time() - t) / 60, 1)}
+    tag = f"step_{step}"
+    with open(eval_dir / f"{tag}_generations.jsonl", "w", encoding="utf-8") as f:
+        for g in graded:
+            f.write(json.dumps(g, ensure_ascii=False) + "\n")
+    (eval_dir / f"{tag}.json").write_text(json.dumps(summary, indent=2))
+    print(f"eval {tag}: accuracy {summary['accuracy']:.3f} ± {summary['ci95']:.3f} | answered {summary['answered']:.2f} | "
+          f"cut off {summary['cut_off']:.2f} | {summary['minutes']:.1f} min", flush=True)
+    return summary
 
 
 def save_checkpoint(out: Path, step: int, policy, stream, keep_checkpoints: int) -> Path:
@@ -153,7 +213,9 @@ def main(argv=None) -> None:
         dtype = torch.float32
 
     if args.max_model_len is None:
-        args.max_model_len = 1280 + args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
+        train_need = args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
+        eval_need = args.eval_max_tokens if args.eval_every > 0 else 0
+        args.max_model_len = 1280 + max(train_need, eval_need)
     resume = None if args.no_resume else latest_checkpoint(out)
     state = json.loads((resume / "state.json").read_text()) if resume else None
     config = vars(args) | {"resumed_from": str(resume) if resume else None}
@@ -196,6 +258,10 @@ def main(argv=None) -> None:
         step = state["step"]
         engine.set_adapter(resume / "adapter", step)
         print(f"Resumed from {resume} at step {step}")
+
+    eval_puzzles = load_eval_puzzles(args.eval_limit) if args.eval_every > 0 else None
+    if args.eval_every > 0 and step == 0 and not (out / "eval" / "step_0.json").exists():
+        run_inline_eval(out, 0, args, policy, engine, free_gpu, eval_puzzles)
 
     stop_requested = False
     prev_handlers: dict[int, object] = {}
@@ -336,6 +402,9 @@ def main(argv=None) -> None:
             if step % args.save_every == 0 or (args.steps and step == args.steps) or stop_requested:
                 ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
                 print(f"saved checkpoint {ck}", flush=True)
+
+            if args.eval_every > 0 and step % args.eval_every == 0 and not stop_requested:
+                run_inline_eval(out, step, args, policy, engine, free_gpu, eval_puzzles)
 
             if stop_requested:
                 break

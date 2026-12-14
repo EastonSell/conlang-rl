@@ -102,3 +102,30 @@ def benchmark_puzzles() -> list[dict]:
                for r in sample.to_dict("records")]
     assert len(puzzles) == 240 and len({p["puzzle_id"] for p in puzzles}) == 240
     return puzzles
+
+
+def stratified_benchmark_sample(puzzles: list[dict], limit: int) -> list[dict]:
+    """Select `limit` puzzles proportionally across (mode, script, direction) cells, preserving order within cells."""
+    if limit <= 0 or limit >= len(puzzles):
+        return list(puzzles)
+    cells: dict[tuple, list[dict]] = {}
+    for p in puzzles:
+        key = (p.get("mode"), p.get("script"), p.get("direction"))
+        cells.setdefault(key, []).append(p)
+    keys = list(cells)
+    total = len(puzzles)
+    raw = {k: limit * len(cells[k]) / total for k in keys}
+    if limit >= len(keys):
+        counts = {k: min(len(cells[k]), max(1, int(raw[k]))) for k in keys}
+    else:
+        counts = {k: min(len(cells[k]), int(raw[k])) for k in keys}
+    while sum(counts.values()) < limit:
+        k = max((k for k in keys if counts[k] < len(cells[k])), key=lambda x: raw[x] - counts[x])
+        counts[k] += 1
+    while sum(counts.values()) > limit:
+        k = min((k for k in keys if counts[k] > 1), key=lambda x: raw[x] - counts[x])
+        counts[k] -= 1
+    out: list[dict] = []
+    for k in keys:
+        out.extend(cells[k][: counts[k]])
+    return out
