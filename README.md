@@ -133,7 +133,7 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 | `--advantage` | `rank` | `rank`: the Grad-OT writeup's quantile ranks; `grpo`: (reward - mean) / std |
 | `--kl-coef` | 0 | the writeup used 0.015; costs one more forward pass per answer |
 | `--vllm-memory` | all free memory less 1.5 GB | share of the 5070 Ti that vLLM takes while sampling; memory the display uses is left alone |
-| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size. Its kernel is compiled on first use with the CUDA compiler that came with the pinned packages |
+| `--kv-cache-dtype` | `auto` | `fp8` stores the answers in progress at half the size: 1.9 times the tokens per second on the 5070 Ti. Its kernel is compiled on first use (a few minutes, once) with the CUDA compiler that came with the pinned packages. Whether it changes accuracy is not measured yet |
 | `--model` | `EastonS/qwen3-1.7b-conlang` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B` |
 
 If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.7) or `--max-new-tokens`, or add `--enforce-eager`.
@@ -167,6 +167,7 @@ memory held by Windows. Step 1 of each run:
 | first version, temperature 0.6 | 55% | 36,352 | 4.6 min | 1,387 | 14 of 16 | 6.4 min |
 | now, 4,096-token budget | 83% | 77,396 | 3.6 min | 1,777 | 14 of 16 | 5.3 min |
 | now, 3,072-token budget (default) | 83% | 77,813 | 2.6 min | 2,118 | 15 of 16 | 4.1 min |
+| now, 4,096-token budget, `--kv-cache-dtype fp8` | 83% | 141,553 | 1.9 min | 3,354 | 11 of 16 | 3.4 min |
 
 The trainer itself peaks at about 5 GB. Each new token reads the stored context of every answer in progress, so
 speed depends mostly on how long the answers are; that is why the shorter budget and stopping looping answers help

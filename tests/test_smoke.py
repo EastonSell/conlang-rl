@@ -157,6 +157,19 @@ def test_cuda_tools_for_jit(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", "/usr/bin")
     monkeypatch.setattr(sys, "path", [str(tmp_path / "nothing"), str(site)])
     monkeypatch.setattr(sys, "executable", str(venv_bin / "python"))
+    (site / "nvidia" / "cu13" / "lib").mkdir()
+    (site / "nvidia" / "cu13" / "lib" / "libcudart.so.13").write_text("")
+    driver = tmp_path / "wsl" / "libcuda.so.1"
+    driver.parent.mkdir()
+    driver.write_text("")
+    monkeypatch.setattr(rollout, "LIBCUDA", (str(tmp_path / "missing.so"), str(driver)))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("LIBRARY_PATH", raising=False)
     env = rollout.cuda_tools_for_jit()
     assert env["CUDA_HOME"] == str(site / "nvidia" / "cu13")
     assert env["PATH"].split(":")[0] == str(venv_bin)
+    links = tmp_path / "cache" / "conlang-rl" / "cuda-links"
+    assert env["LIBRARY_PATH"] == str(links)
+    assert (links / "libcudart.so").resolve() == (site / "nvidia" / "cu13" / "lib" / "libcudart.so.13").resolve()
+    assert (links / "libcuda.so").resolve() == driver.resolve()
+    rollout.cuda_tools_for_jit()  # a second call reuses the links

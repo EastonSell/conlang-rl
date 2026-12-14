@@ -40,22 +40,57 @@ class Sample:
 LOOP_FINISH = "repetition"  # vLLM's finish reason when it stops an answer repeating itself
 
 
+# Where the NVIDIA driver's libcuda lives: WSL2 first, then the usual Linux places.
+LIBCUDA = ("/usr/lib/wsl/lib/libcuda.so", "/usr/lib/wsl/lib/libcuda.so.1", "/usr/lib/x86_64-linux-gnu/libcuda.so",
+           "/usr/lib/x86_64-linux-gnu/libcuda.so.1", "/usr/lib64/libcuda.so.1")
+
+
+def _link_folder(cuda_home: Path | None) -> Path | None:
+    """A folder with unversioned libcudart.so and libcuda.so links: the kernel build links with -lcudart -lcuda, and
+    the pip CUDA packages and the driver ship only versioned names."""
+    links = {}
+    if cuda_home:
+        rt = sorted((cuda_home / "lib").glob("libcudart.so*"))
+        if rt:
+            links["libcudart.so"] = rt[-1]
+    drv = next((Path(c) for c in LIBCUDA if Path(c).exists()), None)
+    if drv:
+        links["libcuda.so"] = drv
+    if not links:
+        return None
+    folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "conlang-rl" / "cuda-links"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, target in links.items():
+        link = folder / name
+        if link.is_symlink() and Path(os.readlink(link)) != target:
+            link.unlink()
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(target)
+    return folder
+
+
 def cuda_tools_for_jit() -> dict:
     """Environment for kernels compiled on first use (FlashInfer's fp8 KV-cache attention): CUDA_HOME at the nvcc that
-    the pip CUDA packages put next to the installed packages, and the venv's bin folder (ninja) on PATH. Set both or
-    neither: with CUDA_HOME but no ninja, vLLM tries to build kernels and fails even without fp8."""
+    the pip CUDA packages put next to the installed packages, the venv's bin folder (ninja) on PATH, and LIBRARY_PATH
+    at unversioned links to the CUDA runtime and driver. Set together or not at all: with CUDA_HOME but no ninja, vLLM
+    tries to build kernels and fails even without fp8."""
     env = {}
-    if not os.environ.get("CUDA_HOME"):
+    cuda_home = Path(os.environ["CUDA_HOME"]) if os.environ.get("CUDA_HOME") else None
+    if cuda_home is None:
         for base in map(Path, sys.path):
             for sub in ("nvidia/cu13", "nvidia/cuda_nvcc"):
                 if (base / sub / "bin" / "nvcc").exists():
-                    env["CUDA_HOME"] = str(base / sub)
+                    cuda_home = base / sub
+                    env["CUDA_HOME"] = str(cuda_home)
                     break
-            if env:
+            if cuda_home:
                 break
     bindir = str(Path(sys.executable).parent)
     if (Path(bindir) / "ninja").exists() and bindir not in os.environ.get("PATH", "").split(os.pathsep):
         env["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+    folder = _link_folder(cuda_home)
+    if folder and str(folder) not in os.environ.get("LIBRARY_PATH", "").split(os.pathsep):
+        env["LIBRARY_PATH"] = os.pathsep.join(x for x in (str(folder), os.environ.get("LIBRARY_PATH", "")) if x)
     return env
 
 
