@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from conlang_rl import conlang_gen as gen
-from conlang_rl.advantages import advantages, grpo_advantages, rank_advantages, split_advantages
+from conlang_rl.advantages import advantages, centered_advantages, grpo_advantages, rank_advantages, split_advantages
 from conlang_rl.grad_ot import countsketch, ot_direction, scores
 from conlang_rl.grading import final_response, grade
 from conlang_rl.puzzles import BUCKETS, PuzzleStream
@@ -78,6 +78,16 @@ def test_grpo_advantages():
     a = grpo_advantages([1, 0, 0, 0])
     assert sum(a) == pytest.approx(0) and a[0] == pytest.approx(math.sqrt(3))
     assert grpo_advantages([0.5] * 4) == [0.0] * 4
+
+
+def test_centered_advantages():
+    assert centered_advantages([]) == []
+    assert centered_advantages([0.4]) == [0.0]
+    assert centered_advantages([0.3] * 8) == [0.0] * 8
+    a = centered_advantages([0.4, 0.1, 0.1, 0.2])
+    assert sum(a) == pytest.approx(0.0)
+    assert a == pytest.approx([0.2, -0.1, -0.1, 0.0])
+    assert advantages([0.4, 0.1, 0.1, 0.2], "centered") == pytest.approx(a)
 
 
 # Grad-OT
@@ -197,6 +207,59 @@ def test_split_advantages_shapes_within_equal_correctness(kind):
     rs = [0.0, -0.3, 0.0, 0.0, -0.3, -0.3, -0.5, -0.5]
     adv = split_advantages(rc, rs, corr, kind, 0.1)
     assert adv[0] > adv[1] > adv[2] == adv[3] > adv[4] == adv[5] > adv[6] == adv[7]
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_centered_shaping(kind):
+    corr = [True, True, False, False, False, False, False, False]
+    rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    rs = [0.0, -0.3, 0.4, 0.15, 0.15, 0.1, 0.1, 0.0]
+    assert split_advantages(rc, rs, corr, kind, 0.5, None) == pytest.approx(split_advantages(rc, rs, corr, kind, 0.5, kind))
+
+    # Low-spread olympiad all-wrong (sim in 0.05..0.25, C=0.5, w=2) produces small advantages (<= 0.15)
+    oly_sims = [0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.05]
+    oly_adv = split_advantages([0.0] * 8, [0.5 * s for s in oly_sims], [False] * 8, kind, 2.0, "centered")
+    assert max(abs(a) for a in oly_adv) <= 0.15 + 1e-12
+    assert sum(oly_adv) == pytest.approx(0.0)
+
+    # Hebrew near-miss all-wrong: exact +0.4875 and -0.1125, strictly below 2/8 right answer's 1.150
+    heb_sims = [0.8, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 0.2]
+    heb_adv = split_advantages([0.0] * 8, [0.5 * s for s in heb_sims], [False] * 8, kind, 2.0, "centered")
+    assert heb_adv[0] == pytest.approx(0.4875)
+    assert heb_adv[4] == pytest.approx(-0.1125)
+    assert heb_adv[0] < rank_advantages([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])[0]
+    assert sum(heb_adv) == pytest.approx(0.0)
+
+    # Single-member stratum (1 right, 7 wrong): single right gets a_shape == 0.0, 7 wrong centered independently
+    one_corr = [True] + [False] * 7
+    one_rc = [1.0] + [0.0] * 7
+    one_rs = [-0.3, 0.4, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+    one_adv = split_advantages(one_rc, one_rs, one_corr, kind, 2.0, "centered")
+    base_rc = advantages(one_rc, kind)
+    assert one_adv[0] == pytest.approx(base_rc[0])
+    wrong_shape = centered_advantages(one_rs[1:])
+    assert one_adv[1:] == pytest.approx([base_rc[1 + i] + 2.0 * wrong_shape[i] for i in range(7)])
+
+    # Mixed 2 right (1 forced -0.3, 1 unforced 0.0) + 6 wrong: right stratum gets +-0.15 * w, wrong centered independently
+    mix_corr = [True, True, False, False, False, False, False, False]
+    mix_rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mix_rs = [-0.3, 0.0, 0.4, 0.1, 0.1, 0.1, 0.1, 0.1]
+    w = 1.5
+    mix_adv = split_advantages(mix_rc, mix_rs, mix_corr, kind, w, "centered")
+    mix_base = advantages(mix_rc, kind)
+    assert mix_adv[0] == pytest.approx(mix_base[0] - 0.15 * w)
+    assert mix_adv[1] == pytest.approx(mix_base[1] + 0.15 * w)
+    mix_wrong_shape = centered_advantages(mix_rs[2:])
+    assert mix_adv[2:] == pytest.approx([mix_base[2 + i] + w * mix_wrong_shape[i] for i in range(6)])
+
+    # No-answer (r_shape = 0) sits below answered wrong answers by the wrong-stratum mean
+    na_rs = [0.0, 0.4, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+    na_adv = split_advantages([0.0] * 8, na_rs, [False] * 8, kind, 1.0, "centered")
+    assert na_adv[0] == pytest.approx(-statistics_mean(na_rs))
+
+
+def statistics_mean(xs: list[float]) -> float:
+    return sum(xs) / len(xs)
 
 
 def test_similarity_and_partial_credit_rewards():

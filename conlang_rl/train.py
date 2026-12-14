@@ -57,6 +57,7 @@ def parse_args(argv=None):
     ap.add_argument("--no-answer-reward", type=float, default=-0.5, help="reward for an answer with no <answer> after its reasoning (cut off or untagged); wrong answers get 0, right ones 1")
     ap.add_argument("--partial-credit", type=float, default=0.0, help="opt-in scale C in [0, 1) for wrong-answer similarity credit added to r_shape (0: off)")
     ap.add_argument("--shaping-weight", type=float, default=None, help="opt-in weight w for split advantages A = A_correct + w * A_shape within equal-correctness answers (unset: single ranking on total reward)")
+    ap.add_argument("--shaping-advantage", choices=("rank", "grpo", "centered"), default=None, help="advantage transform for the shaping term when --shaping-weight is set (unset: same as --advantage; centered: raw r_shape - stratum mean)")
     ap.add_argument("--ppo-epochs", type=int, default=1, help="gradient epochs per rollout batch (>1 enables DAPO/GRPO clipped surrogate)")
     ap.add_argument("--mini-batches", type=int, default=1, help="optimizer mini-batches per epoch (>1 enables clipped surrogate)")
     ap.add_argument("--clip-eps-low", type=float, default=0.2, help="lower PPO/DAPO clipping epsilon")
@@ -327,6 +328,8 @@ def main(argv=None) -> None:
         raise SystemExit(f"--partial-credit must be in [0, 1), got {args.partial_credit}")
     if args.bucket_floor < 0.0:
         raise SystemExit(f"--bucket-floor must be >= 0, got {args.bucket_floor}")
+    if args.shaping_advantage is not None and args.shaping_weight is None:
+        raise SystemExit("--shaping-advantage requires --shaping-weight")
     out = Path(args.out)
     lock_path = _acquire_run_lock(out)
     try:
@@ -532,6 +535,7 @@ def _run_main(args, out: Path) -> None:
                         [r["grade"].correct for r in members],
                         args.advantage,
                         args.shaping_weight,
+                        args.shaping_advantage,
                     )
                 for r, a in zip(members, advs):
                     r["adv"] = a

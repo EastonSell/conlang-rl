@@ -703,3 +703,32 @@ def test_partial_credit_and_bucket_floor(tiny_model, tmp_path, monkeypatch):
     m = json.loads((out / "metrics.jsonl").read_text().strip())
     assert m["mean_partial_credit"] is not None and m["mean_partial_credit"] > 0.0
     assert m["correct_mixed_groups"] == 0 and m["informative_groups"] == 2
+
+
+def test_shaping_advantage_cli_and_smoke(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+
+    assert train.parse_args(["--out", "x"]).shaping_advantage is None
+
+    with pytest.raises(SystemExit, match="--shaping-advantage requires --shaping-weight"):
+        train.main(["--out", str(tmp_path / "bad_sa"), "--shaping-advantage", "centered"])
+
+    preds = ["a bird will swim", "a dog runs", "completely wrong", "a bird swim"]
+    idx = {"i": 0}
+
+    def fake_grade(text, answers):
+        p = preds[idx["i"] % len(preds)]
+        idx["i"] += 1
+        return Grade(correct=False, answered=True, closed=True, predicted=p)
+
+    monkeypatch.setattr(train, "grade_sample", fake_grade)
+    out = tmp_path / "sa_run"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "2", "--group-size", "4", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--partial-credit", "0.5", "--shaping-weight", "1.5",
+                "--shaping-advantage", "centered", "--ot-layers", "2"])
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["shaping_advantage"] == "centered"
+    m = json.loads((out / "metrics.jsonl").read_text().strip())
+    assert m["informative_groups"] == 2 and m["correct_mixed_groups"] == 0
