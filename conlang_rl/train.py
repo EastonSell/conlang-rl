@@ -71,11 +71,11 @@ def parse_args(argv=None):
     ap.add_argument("--gpu", default="largest", help="largest, smallest, or an nvidia-smi index")
     ap.add_argument("--vllm-memory", type=float, default=None, help="share of GPU memory for vLLM (default: all that is free less 1.5 GB with sleep mode, 0.40 without)")
     ap.add_argument("--kv-cache-dtype", default=None, help="vLLM's KV cache type: fp8 (default on RTX 40 series and newer: about 1.9x the tokens/s) or auto (the model's own type; the default on older GPUs)")
-    ap.add_argument("--vllm-quantization", default=None, help="optional vLLM quantization (e.g. fp8 or bitsandbytes for larger models)")
+    ap.add_argument("--vllm-quantization", default=None, help="(experimental) vLLM quantization (e.g. fp8 or bitsandbytes for larger models)")
     ap.add_argument("--no-vllm-sleep", action="store_true", help="keep vLLM's memory while training (needs a lower --vllm-memory)")
     ap.add_argument("--no-grad-checkpointing", action="store_true", help="disable activation checkpointing for faster training when VRAM allows")
     ap.add_argument("--no-thinking", action="store_true", help="disable thinking mode in chat template")
-    ap.add_argument("--load-in-4bit", action="store_true", help="load base model in 4-bit NF4 QLoRA (needs bitsandbytes; allows 4B-8B models on 16 GB)")
+    ap.add_argument("--load-in-4bit", action="store_true", help="(experimental) load base model in 4-bit NF4 QLoRA (needs bitsandbytes and matching --vllm-quantization)")
     ap.add_argument("--enforce-eager", action="store_true", help="no CUDA graphs in vLLM: less memory, slower")
     ap.add_argument("--logit-chunk", type=int, default=512)
     ap.add_argument("--save-every", type=int, default=10)
@@ -304,6 +304,11 @@ def _run_main(args, out: Path) -> None:
 
     if args.engine == "vllm" and sys.platform == "win32" and importlib.util.find_spec("vllm") is None:
         raise SystemExit("vLLM only runs on Linux/WSL2. Run inside WSL2 Ubuntu (see README), or pass --engine hf for native Windows CUDA.")
+    if args.load_in_4bit:
+        if importlib.util.find_spec("bitsandbytes") is None:
+            raise SystemExit("4-bit QLoRA (--load-in-4bit) requires bitsandbytes: uv pip install bitsandbytes")
+        if args.engine == "vllm" and not args.vllm_quantization:
+            raise SystemExit("--load-in-4bit with --engine vllm requires a matching --vllm-quantization (e.g. bitsandbytes) so sampler and trainer use the same quantized base model")
 
     if args.max_model_len is None:
         train_need = args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
@@ -329,7 +334,8 @@ def _run_main(args, out: Path) -> None:
     kv_label = "hf"
     if args.engine == "vllm":
         sleep = not args.no_vllm_sleep
-        mem = args.vllm_memory or (vllm_memory_share() if sleep else 0.40)
+        trainer_offloads = sleep and not args.load_in_4bit
+        mem = args.vllm_memory or (vllm_memory_share() if trainer_offloads else 0.40)
         print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
         kv = args.kv_cache_dtype or ("fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "auto")
         kv_label = kv

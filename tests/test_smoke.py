@@ -401,8 +401,10 @@ def test_hf_batched_left_padded_generation(tiny_model):
     assert len(groups_greedy) == 2 and all(len(g) == 1 for g in groups_greedy)
 
 
-def test_no_thinking_and_template_fallback(tiny_model):
+def test_no_thinking_and_template_fallback(tiny_model, tmp_path, monkeypatch):
+    import importlib.util
     from types import SimpleNamespace
+    from conlang_rl import train
     from conlang_rl.policy import Policy, _find_decoder_and_layers
 
     pol_off = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2, enable_thinking=False)
@@ -420,9 +422,28 @@ def test_no_thinking_and_template_fallback(tiny_model):
     pol_off.tok.apply_chat_template = strict_template
     assert len(pol_off.chat_ids("hello")) > 0
 
-    gpt_like = SimpleNamespace(transformer=SimpleNamespace(h=["l0", "l1"]), lm_head="head")
-    dec, layers, head = _find_decoder_and_layers(gpt_like)
-    assert dec is gpt_like.transformer and layers == ["l0", "l1"] and head == "head"
+    mm_like = SimpleNamespace(
+        language_model=SimpleNamespace(model=SimpleNamespace(layers=["l0", "l1"])),
+        lm_head=SimpleNamespace(bias=None),
+    )
+    dec, layers, head = _find_decoder_and_layers(mm_like)
+    assert dec is mm_like.language_model.model and layers == ["l0", "l1"] and head is mm_like.lm_head
+
+    biased = SimpleNamespace(model=SimpleNamespace(layers=["l0"]), lm_head=SimpleNamespace(bias=torch.zeros(4)))
+    with pytest.raises(ValueError, match="biased lm_head"):
+        _find_decoder_and_layers(biased)
+
+    softcapped = SimpleNamespace(
+        model=SimpleNamespace(layers=["l0"]),
+        lm_head=SimpleNamespace(bias=None),
+        config=SimpleNamespace(final_logit_softcapping=30.0),
+    )
+    with pytest.raises(ValueError, match="final_logit_softcapping"):
+        _find_decoder_and_layers(softcapped)
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name in ("bitsandbytes", "vllm") else None)
+    with pytest.raises(SystemExit, match="vllm-quantization"):
+        train.main(["--out", str(tmp_path / "q4"), "--device", "cpu", "--engine", "vllm", "--load-in-4bit"])
 
 
 def test_clipped_multi_epoch_update(tiny_model):

@@ -29,7 +29,7 @@ def _fused_attention_works(device: torch.device, dtype: torch.dtype) -> bool:
 
 
 def _find_decoder_and_layers(inner):
-    """Locate (decoder, layers, lm_head) across Qwen/Llama/Mistral/Gemma/GPT-style causal LMs."""
+    """Locate (decoder, layers, lm_head) across Qwen/Llama/Mistral/Gemma causal LMs."""
     lm_head = getattr(inner, "lm_head", None) or inner.get_output_embeddings()
     if hasattr(inner, "language_model") and hasattr(inner.language_model, "model"):
         decoder = inner.language_model.model
@@ -37,13 +37,17 @@ def _find_decoder_and_layers(inner):
     elif hasattr(inner, "model") and hasattr(inner.model, "layers"):
         decoder = inner.model
         layers = inner.model.layers
-    elif hasattr(inner, "transformer") and hasattr(inner.transformer, "h"):
-        decoder = inner.transformer
-        layers = inner.transformer.h
     else:
+        raise AttributeError(f"Cannot locate decoder layers on {type(inner).__name__}")
+    if layers is None:
         raise AttributeError(f"Cannot locate decoder layers on {type(inner).__name__}")
     if lm_head is None:
         raise AttributeError(f"Cannot locate lm_head on {type(inner).__name__}")
+    if getattr(lm_head, "bias", None) is not None:
+        raise ValueError("Models with a biased lm_head are not supported (log-probabilities use lm_head.weight only)")
+    for obj in (inner, decoder):
+        if getattr(getattr(obj, "config", None), "final_logit_softcapping", None):
+            raise ValueError("Models with final_logit_softcapping are not supported (log-probabilities use lm_head.weight only)")
     return decoder, list(layers), lm_head
 
 
