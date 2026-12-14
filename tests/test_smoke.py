@@ -971,3 +971,21 @@ def test_stop_during_sample_and_save_every_zero(tiny_model, tmp_path, monkeypatc
                 "--answer-tokens", "0", "--save-every", "0", "--ot-layers", "2"])
     assert not (out_zero / "checkpoints" / "step_1").exists()
     assert (out_zero / "checkpoints" / "step_2" / "state.json").exists()
+
+
+def test_sketch_empty_completion_returns_zero_vector(tiny_model):
+    from conlang_rl.grad_ot import scores
+    from conlang_rl.policy import Policy
+
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    before = [p.requires_grad for p in pol.params]
+    prompt = torch.tensor(pol.chat_ids("hello"))
+    u = pol.sketch(prompt, len(prompt), dim=64, seed=3)
+    assert u.shape == (64,) and u.dtype == torch.float32 and torch.equal(u, torch.zeros(64))
+    assert [p.requires_grad for p in pol.params] == before
+    assert all(not w.requires_grad for w in pol.sketch_weights)
+
+    non_empty = pol.sketch(torch.tensor(pol.chat_ids("hello") + [11, 22]), len(prompt), dim=64, seed=3)
+    sk = torch.stack([non_empty, u])
+    s, stats = scores(sk, [True, False], [2, 0])
+    assert len(s) == 2 and "ot_w1" in stats

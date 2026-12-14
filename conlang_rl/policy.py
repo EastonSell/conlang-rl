@@ -202,6 +202,8 @@ class Policy:
     def sketch(self, ids: torch.Tensor, n_prompt: int, dim: int = 512, seed: int = 0, mask: torch.Tensor | None = None) -> torch.Tensor:
         """u(y): the CountSketched gradient of the mean completion log-probability (over the tokens in mask) with
         respect to the top layers' projection weights, on the unit sphere (CPU)."""
+        if len(ids) <= n_prompt:
+            return torch.zeros(dim, dtype=torch.float32)
         flags = [p.requires_grad for p in self.params]
         for p in self.params:
             p.requires_grad_(False)
