@@ -15,6 +15,7 @@ import statistics
 import sys
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MODEL = "EastonS/qwen3-1.7b-conlang"
@@ -243,6 +244,29 @@ def _release_run_lock(lock_path: Path) -> None:
         pass
 
 
+def _archive_previous_run(out: Path) -> Path | None:
+    has_ckpt = (out / "checkpoints").exists() and any((out / "checkpoints").glob("step_*"))
+    has_adapters = (out / "adapters").exists() and any((out / "adapters").iterdir())
+    if not (has_ckpt or has_adapters or any((out / name).exists() for name in ("metrics.jsonl", "samples.jsonl", "eval", "eval_inline"))):
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = out / f"previous-{stamp}"
+    n = 1
+    while dest.exists():
+        dest = out / f"previous-{stamp}-{n}"
+        n += 1
+    dest.mkdir(parents=True)
+    for name in ("metrics.jsonl", "samples.jsonl", "config.json", "eval", "eval_inline"):
+        src = out / name
+        if src.exists():
+            src.rename(dest / name)
+    for name in ("checkpoints", "adapters"):
+        src = out / name
+        if src.exists() and any(src.iterdir()):
+            src.rename(dest / name)
+    return dest
+
+
 def save_checkpoint(out: Path, step: int, policy, stream, keep_checkpoints: int) -> Path:
     import torch
 
@@ -279,8 +303,6 @@ def main(argv=None) -> None:
 
 
 def _run_main(args, out: Path) -> None:
-    (out / "adapters").mkdir(parents=True, exist_ok=True)
-    (out / "checkpoints").mkdir(exist_ok=True)
     if args.device == "cuda":
         from . import gpus
 
@@ -315,9 +337,11 @@ def _run_main(args, out: Path) -> None:
         eval_need = args.eval_max_tokens if args.eval_every > 0 else 0
         args.max_model_len = 1280 + max(train_need, eval_need)
     if args.no_resume:
-        for p in (out / "checkpoints").iterdir():
-            if p.name.startswith(("step_", ".tmp_step_", ".old_step_")):
-                shutil.rmtree(p, ignore_errors=True)
+        archived = _archive_previous_run(out)
+        if archived is not None:
+            print(f"Moved previous run to {archived}", flush=True)
+    (out / "adapters").mkdir(parents=True, exist_ok=True)
+    (out / "checkpoints").mkdir(exist_ok=True)
     resume = None if args.no_resume else latest_checkpoint(out)
     state = json.loads((resume / "state.json").read_text()) if resume else None
     config = vars(args) | {"resumed_from": str(resume) if resume else None}

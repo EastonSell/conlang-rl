@@ -232,10 +232,31 @@ def test_save_checkpoint_atomic_overwrite_and_no_resume(tiny_model, tmp_path):
     assert not list((out / "checkpoints").glob(".old_step_*"))
 
     (out / "checkpoints" / "step_50").mkdir(parents=True)
+    (out / "checkpoints" / "step_50" / "state.json").write_text(json.dumps({"step": 50}), encoding="utf-8")
+    (out / "metrics.jsonl").write_text(json.dumps({"step": 50}) + "\n", encoding="utf-8")
+    (out / "samples.jsonl").write_text(json.dumps({"step": 50}) + "\n", encoding="utf-8")
+    (out / "eval").mkdir(parents=True)
+    (out / "eval" / "step_50.json").write_text("{}")
+    (out / "eval_inline").mkdir(parents=True)
+    (out / "eval_inline" / "step_50.json").write_text("{}")
+    (out / "adapters" / "step_50").mkdir(parents=True)
+
     train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
                 "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
                 "--answer-tokens", "0", "--save-every", "1", "--no-resume", "--ot-layers", "2"])
     assert not (out / "checkpoints" / "step_50").exists()
+    prev_dirs = list(out.glob("previous-*"))
+    assert len(prev_dirs) == 1
+    prev = prev_dirs[0]
+    assert (prev / "checkpoints" / "step_50" / "state.json").exists()
+    assert json.loads((prev / "metrics.jsonl").read_text().strip()) == {"step": 50}
+    assert (prev / "samples.jsonl").exists()
+    assert (prev / "eval" / "step_50.json").exists()
+    assert (prev / "eval_inline" / "step_50.json").exists()
+    assert (prev / "adapters" / "step_50").exists()
+
+    new_metrics = [json.loads(l) for l in open(out / "metrics.jsonl", encoding="utf-8")]
+    assert [m["step"] for m in new_metrics] == [1]
     assert (out / "checkpoints" / "step_1" / "state.json").exists()
 
 
