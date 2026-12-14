@@ -1,6 +1,7 @@
 """Two RL steps end to end on the CPU with a tiny random Qwen3 and transformers sampling (no GPU, no vLLM)."""
 import json
 import random
+import sys
 
 import pytest
 import torch
@@ -175,6 +176,7 @@ def test_cuda_tools_for_jit(tmp_path, monkeypatch):
     rollout.cuda_tools_for_jit()  # a second call reuses the links
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(SIGINT) aborts Windows test process")
 def test_atomic_checkpoint_and_graceful_stop(tiny_model, tmp_path, monkeypatch):
     import os
     import signal
@@ -200,6 +202,68 @@ def test_atomic_checkpoint_and_graceful_stop(tiny_model, tmp_path, monkeypatch):
     assert (out / "checkpoints" / "step_1" / "state.json").exists()
     assert not list((out / "checkpoints").glob(".tmp_step_*"))
     assert signal.getsignal(signal.SIGINT) is prev
+
+
+def test_run_lock_blocks_live_pid(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+
+    out = tmp_path / "locked_run"
+    (out / "adapters" / "step_1").mkdir(parents=True)
+    (out / ".train.lock").write_text("999999", encoding="utf-8")
+    monkeypatch.setattr(train, "_pid_is_alive", lambda pid: pid == 999999)
+    with pytest.raises(SystemExit, match="already using"):
+        train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu", "--steps", "1"])
+    assert (out / "adapters" / "step_1").exists()
+
+
+def test_save_checkpoint_atomic_overwrite_and_no_resume(tiny_model, tmp_path):
+    from conlang_rl import train
+    from conlang_rl.policy import Policy
+    from conlang_rl.puzzles import PuzzleStream
+
+    out = tmp_path / "ckpt_run"
+    (out / "checkpoints").mkdir(parents=True)
+    pol = Policy(str(tiny_model), "cpu", torch.float32, sketch_layers=2)
+    stream = PuzzleStream()
+    train.save_checkpoint(out, 2, pol, stream, keep_checkpoints=0)
+    train.save_checkpoint(out, 2, pol, stream, keep_checkpoints=0)
+    assert (out / "checkpoints" / "step_2" / "state.json").exists()
+    assert not list((out / "checkpoints").glob(".tmp_step_*"))
+    assert not list((out / "checkpoints").glob(".old_step_*"))
+
+    (out / "checkpoints" / "step_50").mkdir(parents=True)
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--save-every", "1", "--no-resume", "--ot-layers", "2"])
+    assert not (out / "checkpoints" / "step_50").exists()
+    assert (out / "checkpoints" / "step_1" / "state.json").exists()
+
+
+def test_stop_saves_last_completed_step_if_generate_fails(tiny_model, tmp_path, monkeypatch):
+    import signal
+    from conlang_rl import train
+    from conlang_rl.rollout import HFEngine
+
+    out = tmp_path / "pg_stop"
+    orig_generate = HFEngine.generate
+    calls = {"n": 0}
+
+    def flaky_generate(self, *a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            raise RuntimeError("vllm child exited")
+        return orig_generate(self, *a, **kw)
+
+    monkeypatch.setattr(HFEngine, "generate", flaky_generate)
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
+                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+    ck = out / "checkpoints" / "step_1" / "state.json"
+    assert ck.exists()
+    state = json.loads(ck.read_text())
+    assert state["step"] == 1
+    assert not (out / ".train.lock").exists()
 
 
 @pytest.mark.parametrize("temperature", [1.0, 0.6])

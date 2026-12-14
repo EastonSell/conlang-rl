@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import signal
 import statistics
@@ -191,20 +192,75 @@ def run_inline_eval(out: Path, step: int, args, policy, engine, free_gpu: bool, 
             policy.onload()
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return False
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _acquire_run_lock(out: Path) -> Path:
+    out.mkdir(parents=True, exist_ok=True)
+    lock_path = out / ".train.lock"
+    if lock_path.exists():
+        try:
+            pid = int(lock_path.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            pid = 0
+        if pid != os.getpid() and _pid_is_alive(pid):
+            raise SystemExit(f"Another training process (pid {pid}) is already using {out}")
+    tmp = out / f".train.lock.tmp.{os.getpid()}"
+    tmp.write_text(str(os.getpid()), encoding="utf-8")
+    tmp.replace(lock_path)
+    return lock_path
+
+
+def _release_run_lock(lock_path: Path) -> None:
+    try:
+        if lock_path.exists() and lock_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def save_checkpoint(out: Path, step: int, policy, stream, keep_checkpoints: int) -> Path:
     import torch
 
     ckpts_dir = out / "checkpoints"
     ck_tmp = ckpts_dir / f".tmp_step_{step}"
     ck = ckpts_dir / f"step_{step}"
+    ck_old = ckpts_dir / f".old_step_{step}"
     shutil.rmtree(ck_tmp, ignore_errors=True)
+    shutil.rmtree(ck_old, ignore_errors=True)
     ck_tmp.mkdir(parents=True, exist_ok=True)
     policy.save_adapter(ck_tmp / "adapter")
     torch.save(policy.state_dict(), ck_tmp / "optimizer.pt")
     (ck_tmp / "state.json").write_text(json.dumps({"step": step, "stream": stream.state_dict()}))
     if ck.exists():
-        shutil.rmtree(ck, ignore_errors=True)
+        ck.rename(ck_old)
     ck_tmp.rename(ck)
+    if ck_old.exists():
+        shutil.rmtree(ck_old, ignore_errors=True)
     if keep_checkpoints:
         old = sorted(ckpts_dir.glob("step_*"), key=lambda p: int(p.name.split("_")[1]))[:-keep_checkpoints]
         for o in old:
@@ -215,6 +271,14 @@ def save_checkpoint(out: Path, step: int, policy, stream, keep_checkpoints: int)
 def main(argv=None) -> None:
     args = parse_args(argv)
     out = Path(args.out)
+    lock_path = _acquire_run_lock(out)
+    try:
+        _run_main(args, out)
+    finally:
+        _release_run_lock(lock_path)
+
+
+def _run_main(args, out: Path) -> None:
     (out / "adapters").mkdir(parents=True, exist_ok=True)
     (out / "checkpoints").mkdir(exist_ok=True)
     if args.device == "cuda":
@@ -245,6 +309,10 @@ def main(argv=None) -> None:
         train_need = args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
         eval_need = args.eval_max_tokens if args.eval_every > 0 else 0
         args.max_model_len = 1280 + max(train_need, eval_need)
+    if args.no_resume:
+        for p in (out / "checkpoints").iterdir():
+            if p.name.startswith(("step_", ".tmp_step_", ".old_step_")):
+                shutil.rmtree(p, ignore_errors=True)
     resume = None if args.no_resume else latest_checkpoint(out)
     state = json.loads((resume / "state.json").read_text()) if resume else None
     config = vars(args) | {"resumed_from": str(resume) if resume else None}
@@ -254,6 +322,8 @@ def main(argv=None) -> None:
         shutil.rmtree(old_ad, ignore_errors=True)
     for tmp_ck in (out / "checkpoints").glob(".tmp_step_*"):
         shutil.rmtree(tmp_ck, ignore_errors=True)
+    for old_ck in (out / "checkpoints").glob(".old_step_*"):
+        shutil.rmtree(old_ck, ignore_errors=True)
 
     engine = None
     kv_label = "hf"
@@ -317,17 +387,30 @@ def main(argv=None) -> None:
     recent_adapters: list[Path] = []
     print(f"{args.method}: {args.puzzles_per_step} puzzles x {args.group_size} answers per step, up to {args.max_new_tokens:,} new tokens, model {args.model}")
 
+    last_saved_step = step
     try:
         if args.eval_every > 0 and step == 0 and not (out / "eval_inline" / "step_0.json").exists():
             run_inline_eval(out, 0, args, policy, engine, free_gpu, eval_puzzles, kv_label=kv_label)
         while not stop_requested and (args.steps == 0 or step < args.steps):
             t0 = time.time()
+            prev_stream_state = stream.state_dict()
             puzzles = stream.sample(args.puzzles_per_step)
             prompt_ids = [policy.chat_ids(p["prompt"]) for p in puzzles]
             if free_gpu:
                 policy.offload()
-            groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
-                                     top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
+            try:
+                groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
+                                         top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
+            except BaseException as exc:
+                if stop_requested or isinstance(exc, KeyboardInterrupt):
+                    print(f"\nSampling interrupted ({exc}); stopping cleanly.", flush=True)
+                    if step > last_saved_step and step > 0:
+                        stream.load_state_dict(prev_stream_state)
+                        ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                        last_saved_step = step
+                        print(f"saved last completed checkpoint {ck}", flush=True)
+                    break
+                raise
             engine.sleep()
             if free_gpu:
                 policy.onload()
@@ -441,6 +524,7 @@ def main(argv=None) -> None:
             saved_this_step = False
             if step % args.save_every == 0 or (args.steps and step == args.steps) or stop_requested:
                 ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                last_saved_step = step
                 print(f"saved checkpoint {ck}", flush=True)
                 saved_this_step = True
 
@@ -450,6 +534,7 @@ def main(argv=None) -> None:
             if stop_requested:
                 if not saved_this_step:
                     ck = save_checkpoint(out, step, policy, stream, args.keep_checkpoints)
+                    last_saved_step = step
                     print(f"saved checkpoint {ck}", flush=True)
                 break
     finally:
