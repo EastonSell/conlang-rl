@@ -3,6 +3,7 @@ notebooks graded them (same prompt, sampling and checker; one sample per puzzle 
 
     python -m conlang_rl.evaluate --out runs/eval_start            # the starting model
     python -m conlang_rl.evaluate --watch runs/grpo                # each checkpoint as it appears, on the smaller GPU
+    python -m conlang_rl.evaluate --watch runs/grpo --once         # score all unscored checkpoints sequentially and exit
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ def parse_args(argv=None):
     ap.add_argument("--model", default=None, help=f"base model (default: the run's model with --watch, else {DEFAULT_MODEL})")
     ap.add_argument("--adapter", default=None, help="a LoRA adapter folder to score on top of --model")
     ap.add_argument("--watch", default=None, help="an RL run folder: score the starting model, then every checkpoint as it appears")
+    ap.add_argument("--once", action="store_true", help="with --watch: score step_0 and all unscored checkpoints sequentially, then exit")
     ap.add_argument("--out", default=None, help="where to write results (default: <run>/eval with --watch)")
     ap.add_argument("--gpu", default="smallest", help="largest, smallest, or an nvidia-smi index")
     ap.add_argument("--n", type=int, default=1, help="samples per puzzle")
@@ -31,8 +33,12 @@ def parse_args(argv=None):
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--memory", type=float, default=0.88, help="share of GPU memory for vLLM")
+    ap.add_argument("--kv-cache-dtype", default=None, help="vLLM KV-cache dtype (e.g. fp8 or auto)")
+    ap.add_argument("--enforce-eager", action="store_true", help="disable CUDA graphs in vLLM (less VRAM, slower)")
     ap.add_argument("--lora-rank", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0, help="score only the first N puzzles (0: all 240)")
+    ap.add_argument("--stratified", action="store_true", help="when --limit > 0, draw a stratified sample across all cells")
+    ap.add_argument("--no-thinking", action="store_true", help="disable thinking mode in chat template")
     ap.add_argument("--poll", type=int, default=120, help="seconds between looks for new checkpoints")
     ap.add_argument("--seed", type=int, default=0)
     return ap.parse_args(argv)
@@ -67,27 +73,44 @@ def summarize(graded: list[dict]) -> dict:
 
 
 class Scorer:
-    def __init__(self, args, model: str, lora: bool):
+    def __init__(self, args, model: str, lora: bool, *, lora_rank: int | None = None, enable_thinking: bool = True):
         import os
 
         from transformers import AutoTokenizer
 
-        from .puzzles import benchmark_puzzles
-        from .rollout import vllm_dtype
+        from .puzzles import benchmark_puzzles, stratified_benchmark_sample
+        from .rollout import cuda_tools_for_jit, vllm_dtype
 
         dtype = vllm_dtype()
         if dtype == "half":
             os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        if args.kv_cache_dtype and args.kv_cache_dtype.startswith("fp8"):
+            os.environ.update(cuda_tools_for_jit())
         from vllm import LLM, SamplingParams
 
         self.args = args
-        self.puzzles = benchmark_puzzles()[: args.limit or None]
+        all_puzzles = benchmark_puzzles()
+        if args.limit and args.stratified:
+            self.puzzles = stratified_benchmark_sample(all_puzzles, args.limit)
+        elif args.limit:
+            self.puzzles = all_puzzles[: args.limit]
+        else:
+            self.puzzles = all_puzzles
         tok = AutoTokenizer.from_pretrained(model)
         self.prompts = []
         for p in self.puzzles:
-            text = tok.apply_chat_template([{"role": "user", "content": p["prompt"]}], tokenize=False, add_generation_prompt=True, enable_thinking=True)
+            msgs = [{"role": "user", "content": p["prompt"]}]
+            try:
+                text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+            except TypeError:
+                text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             self.prompts.append({"prompt_token_ids": tok(text, add_special_tokens=False)["input_ids"]})
-        kw = dict(enable_lora=True, max_lora_rank=args.lora_rank, max_loras=1) if lora else {}
+        rank = lora_rank if lora_rank is not None else args.lora_rank
+        kw: dict = dict(enable_lora=True, max_lora_rank=rank, max_loras=1) if lora else {}
+        if args.kv_cache_dtype:
+            kw["kv_cache_dtype"] = args.kv_cache_dtype
+        if args.enforce_eager:
+            kw["enforce_eager"] = True
         self.llm = LLM(model=model, dtype=dtype, max_model_len=args.max_model_len, gpu_memory_utilization=args.memory,
                        seed=args.seed, enable_prefix_caching=True, **kw)
         self.params = SamplingParams(n=args.n, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, max_tokens=args.max_tokens)
@@ -131,23 +154,31 @@ def main(argv=None) -> None:
         run = Path(args.watch)
         config = json.loads((run / "config.json").read_text()) if (run / "config.json").exists() else {}
         model = args.model or config.get("model", DEFAULT_MODEL)
+        lora_rank = config.get("lora_r", args.lora_rank)
+        enable_thinking = (not args.no_thinking) and (not config.get("no_thinking", False))
         out = Path(args.out) if args.out else run / "eval"
-        scorer = Scorer(args, model, lora=True)
+        scorer = Scorer(args, model, lora=True, lora_rank=lora_rank, enable_thinking=enable_thinking)
         if not (out / "step_0.json").exists():
             scorer.score(None, "step_0", out)
         while True:
             ckpts = sorted((run / "checkpoints").glob("step_*"), key=lambda p: int(p.name.split("_")[1]))
             todo = [c for c in ckpts if (c / "state.json").exists() and not (out / f"{c.name}.json").exists()]
             if not todo:
+                if args.once:
+                    break
                 time.sleep(args.poll)
                 continue
+            if args.once:
+                for c in todo:
+                    scorer.score(str(c / "adapter"), c.name, out)
+                break
             c = todo[-1]  # the newest; older unscored ones are skipped when training outpaces scoring
             scorer.score(str(c / "adapter"), c.name, out)
     else:
         model = args.model or DEFAULT_MODEL
         out = Path(args.out or "runs/eval")
         tag = Path(args.adapter).parent.name if args.adapter else "start"
-        Scorer(args, model, lora=bool(args.adapter)).score(args.adapter, tag, out)
+        Scorer(args, model, lora=bool(args.adapter), enable_thinking=not args.no_thinking).score(args.adapter, tag, out)
 
 
 if __name__ == "__main__":

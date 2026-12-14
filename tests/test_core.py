@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from conlang_rl import conlang_gen as gen
-from conlang_rl.advantages import grpo_advantages, rank_advantages
+from conlang_rl.advantages import advantages, centered_advantages, grpo_advantages, rank_advantages, split_advantages
 from conlang_rl.grad_ot import countsketch, ot_direction, scores
 from conlang_rl.grading import final_response, grade
 from conlang_rl.puzzles import BUCKETS, PuzzleStream
@@ -80,6 +80,16 @@ def test_grpo_advantages():
     assert grpo_advantages([0.5] * 4) == [0.0] * 4
 
 
+def test_centered_advantages():
+    assert centered_advantages([]) == []
+    assert centered_advantages([0.4]) == [0.0]
+    assert centered_advantages([0.3] * 8) == [0.0] * 8
+    a = centered_advantages([0.4, 0.1, 0.1, 0.2])
+    assert sum(a) == pytest.approx(0.0)
+    assert a == pytest.approx([0.2, -0.1, -0.1, 0.0])
+    assert advantages([0.4, 0.1, 0.1, 0.2], "centered") == pytest.approx(a)
+
+
 # Grad-OT
 
 def test_countsketch_is_fixed_and_keeps_angles():
@@ -122,6 +132,161 @@ def test_benchmark_puzzles_are_all_held_out_typologies():
     for p in puzzles:
         t = p["typology"]
         assert ("free" if t["free_order"] else t["order"], t["case"]) in gen.HELD_OUT
+
+
+def test_stratified_benchmark_sample():
+    from conlang_rl.puzzles import BUCKETS, stratified_benchmark_sample
+
+    synthetic = []
+    idx = 0
+    for m, s, d in BUCKETS:
+        n_cell = 30 if s == "latin" else 15
+        for _ in range(n_cell):
+            synthetic.append({"puzzle_id": f"p{idx}", "mode": m, "script": s, "direction": d})
+            idx += 1
+    sub = stratified_benchmark_sample(synthetic, 64)
+    assert len(sub) == 64
+    assert len({p["puzzle_id"] for p in sub}) == 64
+    cells = {(p["mode"], p["script"], p["direction"]) for p in sub}
+    assert len(cells) == len(BUCKETS)
+    assert sum(1 for p in sub if p["script"] == "latin") == 32
+    assert sum(1 for p in sub if p["script"] == "hebrew") == 16
+    assert sum(1 for p in sub if p["script"] == "arabic") == 16
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_unset_matches_default(kind):
+    import random
+
+    rng = random.Random(42)
+    for _ in range(20):
+        corr = [rng.random() < 0.3 for _ in range(8)]
+        rc = [1.0 + (rng.uniform(0.0, 0.25) if c else 0.0) if c else 0.0 for c in corr]
+        rs = [rng.choice([0.0, -0.3, -0.5]) for _ in range(8)]
+        got = split_advantages(rc, rs, corr, kind, None)
+        want = advantages([c + s for c, s in zip(rc, rs)], kind)
+        assert got == pytest.approx(want)
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_zero_matches_correctness_only(kind):
+    corr = [True, True, False, False, False, False, False, False]
+    rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    rs = [0.0, -0.3, 0.0, 0.0, -0.3, -0.3, -0.5, -0.5]
+    assert split_advantages(rc, rs, corr, kind, 0.0) == pytest.approx(advantages(rc, kind))
+    assert split_advantages([0.0] * 8, rs, [False] * 8, kind, 0.0) == [0.0] * 8
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_all_wrong_scales_linearly_with_weight(kind):
+    rs = [0.0, 0.0, -0.3, -0.3, -0.3, -0.5, -0.5, -0.5]
+    base = advantages(rs, kind)
+    for w in (0.0, 0.1, 0.5, 1.0):
+        got = split_advantages([0.0] * 8, rs, [False] * 8, kind, w)
+        assert got == pytest.approx([w * a for a in base])
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_shapes_within_equal_correctness(kind):
+    from conlang_rl.grading import Grade
+    from conlang_rl.train import reward_of, reward_parts
+
+    outcomes = [
+        (Grade(True, True, True, "a"), False),
+        (Grade(True, True, True, "a"), True),
+        (Grade(False, True, True, "b"), False),
+        (Grade(False, True, True, "b"), True),
+        (Grade(False, False, False, None), True),
+    ]
+    for g, forced in outcomes:
+        rc, rs = reward_parts(g, -0.5, forced=forced, forced_penalty=0.3)
+        assert rc + rs == pytest.approx(reward_of(g, -0.5, forced=forced, forced_penalty=0.3))
+
+    corr = [True, True, False, False, False, False, False, False]
+    rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    rs = [0.0, -0.3, 0.0, 0.0, -0.3, -0.3, -0.5, -0.5]
+    adv = split_advantages(rc, rs, corr, kind, 0.1)
+    assert adv[0] > adv[1] > adv[2] == adv[3] > adv[4] == adv[5] > adv[6] == adv[7]
+
+
+@pytest.mark.parametrize("kind", ["rank", "grpo"])
+def test_split_advantages_centered_shaping(kind):
+    corr = [True, True, False, False, False, False, False, False]
+    rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    rs = [0.0, -0.3, 0.4, 0.15, 0.15, 0.1, 0.1, 0.0]
+    assert split_advantages(rc, rs, corr, kind, 0.5, None) == pytest.approx(split_advantages(rc, rs, corr, kind, 0.5, kind))
+
+    # Low-spread olympiad all-wrong (sim in 0.05..0.25, C=0.5, w=2) produces small advantages (<= 0.15)
+    oly_sims = [0.25, 0.20, 0.18, 0.15, 0.12, 0.10, 0.08, 0.05]
+    oly_adv = split_advantages([0.0] * 8, [0.5 * s for s in oly_sims], [False] * 8, kind, 2.0, "centered")
+    assert max(abs(a) for a in oly_adv) <= 0.15 + 1e-12
+    assert sum(oly_adv) == pytest.approx(0.0)
+
+    # Hebrew near-miss all-wrong: exact +0.4875 and -0.1125, strictly below 2/8 right answer's 1.150
+    heb_sims = [0.8, 0.3, 0.3, 0.3, 0.2, 0.2, 0.2, 0.2]
+    heb_adv = split_advantages([0.0] * 8, [0.5 * s for s in heb_sims], [False] * 8, kind, 2.0, "centered")
+    assert heb_adv[0] == pytest.approx(0.4875)
+    assert heb_adv[4] == pytest.approx(-0.1125)
+    assert heb_adv[0] < rank_advantages([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])[0]
+    assert sum(heb_adv) == pytest.approx(0.0)
+
+    # Single-member stratum (1 right, 7 wrong): single right gets a_shape == 0.0, 7 wrong centered independently
+    one_corr = [True] + [False] * 7
+    one_rc = [1.0] + [0.0] * 7
+    one_rs = [-0.3, 0.4, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+    one_adv = split_advantages(one_rc, one_rs, one_corr, kind, 2.0, "centered")
+    base_rc = advantages(one_rc, kind)
+    assert one_adv[0] == pytest.approx(base_rc[0])
+    wrong_shape = centered_advantages(one_rs[1:])
+    assert one_adv[1:] == pytest.approx([base_rc[1 + i] + 2.0 * wrong_shape[i] for i in range(7)])
+
+    # Mixed 2 right (1 forced -0.3, 1 unforced 0.0) + 6 wrong: right stratum gets +-0.15 * w, wrong centered independently
+    mix_corr = [True, True, False, False, False, False, False, False]
+    mix_rc = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mix_rs = [-0.3, 0.0, 0.4, 0.1, 0.1, 0.1, 0.1, 0.1]
+    w = 1.5
+    mix_adv = split_advantages(mix_rc, mix_rs, mix_corr, kind, w, "centered")
+    mix_base = advantages(mix_rc, kind)
+    assert mix_adv[0] == pytest.approx(mix_base[0] - 0.15 * w)
+    assert mix_adv[1] == pytest.approx(mix_base[1] + 0.15 * w)
+    mix_wrong_shape = centered_advantages(mix_rs[2:])
+    assert mix_adv[2:] == pytest.approx([mix_base[2 + i] + w * mix_wrong_shape[i] for i in range(6)])
+
+    # No-answer (r_shape = 0) sits below answered wrong answers by the wrong-stratum mean
+    na_rs = [0.0, 0.4, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+    na_adv = split_advantages([0.0] * 8, na_rs, [False] * 8, kind, 1.0, "centered")
+    assert na_adv[0] == pytest.approx(-statistics_mean(na_rs))
+
+
+def statistics_mean(xs: list[float]) -> float:
+    return sum(xs) / len(xs)
+
+
+def test_similarity_and_partial_credit_rewards():
+    from conlang_rl.grading import Grade, similarity
+    from conlang_rl.train import reward_of, reward_parts
+
+    assert similarity(None, ["a bird swam"]) == 0.0
+    assert similarity("   ", ["a bird swam"]) == 0.0
+    assert similarity("A BIRD SWAM.", ["a bird swam"]) == pytest.approx(1.0)
+    assert similarity("nope", ["cat", "dog"]) < similarity("cats", ["cat", "dog"])
+    # Word-order swap keeps word F1=1.0 but drops char similarity strictly below 1.0
+    swap = similarity("the dog sees the cat", ["the cat sees the dog"])
+    assert 0.5 < swap < 1.0
+    # Inflection near-miss and 2-letter abjad words still get positive partial credit
+    assert 0.2 < similarity("kalba nora", ["kalbu noru"]) < 0.8
+    assert 0.1 < similarity("כד", ["כב"]) < 0.9
+
+    right = Grade(True, True, True, "a bird swam")
+    wrong = Grade(False, True, True, "a bird will swim")
+    none = Grade(False, False, False, None)
+    sim = similarity(wrong.predicted, ["a bird swam"])
+    assert reward_parts(right, -0.5, partial_credit=0.5, sim=sim) == (1.0, 0.0)
+    assert reward_parts(none, -0.5, partial_credit=0.5, sim=sim) == (0.0, -0.5)
+    rc, rs = reward_parts(wrong, -0.5, forced=True, forced_penalty=0.3, partial_credit=0.5, sim=sim)
+    assert rc == 0.0 and rs == pytest.approx(0.5 * sim - 0.3)
+    assert reward_of(wrong, -0.5, forced=True, forced_penalty=0.3, partial_credit=0.5, sim=sim) == pytest.approx(rc + rs)
+    assert reward_of(wrong, -0.5, partial_credit=0.0, sim=sim) == 0.0
 
 
 def test_prior_leans_toward_solvable_buckets():
