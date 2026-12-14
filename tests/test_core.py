@@ -316,3 +316,18 @@ def test_evaluate_adapter_reads_lora_rank(tmp_path):
     assert _adapter_lora_rank(str(ad), 32) == 32
     (ad / "adapter_config.json").write_text("{broken", encoding="utf-8")
     assert _adapter_lora_rank(str(ad), 32) == 32
+
+
+def test_report_ignores_blank_lines_in_metrics(tmp_path, capsys):
+    import json
+    from conlang_rl import report
+
+    run = tmp_path / "run_blank"
+    run.mkdir()
+    r1 = json.dumps({"step": 1, "pass_rate": 0.1, "cut_off": 0.2, "mean_tokens": 1000, "seconds": {"total": 60}})
+    r2 = json.dumps({"step": 2, "pass_rate": 0.2, "cut_off": 0.1, "mean_tokens": 900, "seconds": {"total": 60}})
+    (run / "metrics.jsonl").write_text(f"{r1}\n\n   \n{r2}\n\n", encoding="utf-8")
+
+    report.main([str(run)])
+    out = capsys.readouterr().out
+    assert "2 steps" in out
