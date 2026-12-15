@@ -208,7 +208,7 @@ def test_atomic_checkpoint_and_graceful_stop(tiny_model, tmp_path, monkeypatch):
     monkeypatch.setattr(train, "grade_sample", fake_grade)
     train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
                 "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     metrics = [json.loads(l) for l in open(out / "metrics.jsonl")]
     assert [m["step"] for m in metrics] == [1]
     assert (out / "checkpoints" / "step_1" / "state.json").exists()
@@ -255,7 +255,7 @@ def test_save_checkpoint_atomic_overwrite_and_no_resume(tiny_model, tmp_path):
 
     train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
                 "--steps", "1", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "1", "--no-resume", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "1", "--no-resume", "--no-sampler-guard", "--ot-layers", "2"])
     assert not (out / "checkpoints" / "step_50").exists()
     prev_dirs = list(out.glob("previous-*"))
     assert len(prev_dirs) == 1
@@ -291,7 +291,7 @@ def test_stop_saves_last_completed_step_if_generate_fails(tiny_model, tmp_path, 
     monkeypatch.setattr(HFEngine, "generate", flaky_generate)
     train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
                 "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     ck = out / "checkpoints" / "step_1" / "state.json"
     assert ck.exists()
     state = json.loads(ck.read_text())
@@ -637,7 +637,7 @@ def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_p
     out_a = tmp_path / "dead_stop"
     train.main(["--model", str(tiny_model), "--out", str(out_a), "--engine", "hf", "--device", "cpu",
                 "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     assert json.loads((out_a / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_a / ".train.lock").exists()
 
@@ -655,7 +655,7 @@ def test_dead_engine_during_generate_saves_last_completed_step(tiny_model, tmp_p
     with pytest.raises(SystemExit, match="vLLM engine died"):
         train.main(["--model", str(tiny_model), "--out", str(out_b), "--engine", "hf", "--device", "cpu",
                     "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                    "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                    "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     assert json.loads((out_b / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_b / ".train.lock").exists()
 
@@ -763,7 +763,7 @@ def test_stop_and_dead_engine_during_sleep_save_last_completed_step(tiny_model, 
     out_a = tmp_path / "sleep_dead_sigint"
     train.main(["--model", str(tiny_model), "--out", str(out_a), "--engine", "hf", "--device", "cpu",
                 "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     assert json.loads((out_a / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_a / ".train.lock").exists()
 
@@ -782,7 +782,7 @@ def test_stop_and_dead_engine_during_sleep_save_last_completed_step(tiny_model, 
     out_b = tmp_path / "sleep_double_ctrlc"
     train.main(["--model", str(tiny_model), "--out", str(out_b), "--engine", "hf", "--device", "cpu",
                 "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     assert json.loads((out_b / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_b / ".train.lock").exists()
 
@@ -800,7 +800,7 @@ def test_stop_and_dead_engine_during_sleep_save_last_completed_step(tiny_model, 
     with pytest.raises(SystemExit, match="vLLM engine died"):
         train.main(["--model", str(tiny_model), "--out", str(out_c), "--engine", "hf", "--device", "cpu",
                     "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                    "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                    "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     assert json.loads((out_c / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_c / ".train.lock").exists()
 
@@ -957,7 +957,7 @@ def test_stop_during_sample_and_save_every_zero(tiny_model, tmp_path, monkeypatc
     out_stop = tmp_path / "stop_sample"
     train.main(["--model", str(tiny_model), "--out", str(out_stop), "--engine", "hf", "--device", "cpu",
                 "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "10", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "10", "--no-sampler-guard", "--ot-layers", "2"])
     assert json.loads((out_stop / "checkpoints" / "step_1" / "state.json").read_text())["step"] == 1
     assert not (out_stop / ".train.lock").exists()
 
@@ -968,7 +968,7 @@ def test_stop_during_sample_and_save_every_zero(tiny_model, tmp_path, monkeypatc
     out_zero = tmp_path / "save_every_zero"
     train.main(["--model", str(tiny_model), "--out", str(out_zero), "--engine", "hf", "--device", "cpu",
                 "--steps", "2", "--puzzles-per-step", "2", "--group-size", "2", "--max-new-tokens", "6",
-                "--answer-tokens", "0", "--save-every", "0", "--ot-layers", "2"])
+                "--answer-tokens", "0", "--save-every", "0", "--no-sampler-guard", "--ot-layers", "2"])
     assert not (out_zero / "checkpoints" / "step_1").exists()
     assert (out_zero / "checkpoints" / "step_2" / "state.json").exists()
 
@@ -1030,3 +1030,157 @@ def test_latest_checkpoint_skips_incomplete_and_non_numeric(tiny_model, tmp_path
 
     got = train.latest_checkpoint(out)
     assert got is not None and got.name == "step_2"
+
+
+def test_is_degenerate_step_thresholds():
+    from conlang_rl.train import is_degenerate_step
+
+    assert not is_degenerate_step(0.0, 0.90, 0.05)  # unlucky batch on hard puzzles, still answering cleanly
+    assert not is_degenerate_step(0.06, 0.15, 0.80)  # solved at least one -> not degenerate
+    assert is_degenerate_step(0.0, 0.10, 0.85)  # Run 2 step 232-240 failure mode
+    assert is_degenerate_step(0.0, 0.15, 0.0)  # collapsed non-answering gibberish
+
+
+def _stub_batch(prompt_ids, n, good: bool):
+    from conlang_rl.rollout import Sample
+
+    if good:
+        # Mix right + wrong per group so informative > 0 and adapter steps
+        return [
+            [
+                Sample(list(ids), [11, 12], f"<think>ok</think><answer>{'good' if k == 0 else 'bad'}</answer>", "stop")
+                for k in range(n)
+            ]
+            for ids in prompt_ids
+        ]
+    return [
+        [Sample(list(ids), [99, 99], "junk token loop", "repetition") for _ in range(n)]
+        for ids in prompt_ids
+    ]
+
+
+def test_sampler_guard_single_bad_batch_recovers(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+    from conlang_rl.rollout import HFEngine
+
+    calls = {"n": 0}
+
+    def fake_gen(self, prompt_ids, n, *a, **kw):
+        calls["n"] += 1
+        return _stub_batch(prompt_ids, n, good=(calls["n"] != 1))
+
+    monkeypatch.setattr(HFEngine, "generate", fake_gen)
+    monkeypatch.setattr(train, "grade_sample", lambda text, ans: Grade("<answer>good</answer>" in text, "<answer>" in text, "<answer>" in text, "good" if "<answer>good</answer>" in text else ("bad" if "<answer>" in text else None)))
+
+    out = tmp_path / "guard_one_bad"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "2", "--puzzles-per-step", "2", "--group-size", "2", "--save-every", "1", "--ot-layers", "2"])
+    assert calls["n"] == 3  # 1 skipped bad batch + 2 healthy steps
+    metrics = [json.loads(l) for l in open(out / "metrics.jsonl", encoding="utf-8")]
+    assert [m["step"] for m in metrics] == [1, 2]
+    assert (out / "checkpoints" / "step_2" / "state.json").exists()
+
+
+def test_sampler_guard_trips_after_two_bad_batches_keeps_last_checkpoint(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+    from conlang_rl.rollout import HFEngine
+
+    calls = {"n": 0}
+
+    def fake_gen(self, prompt_ids, n, *a, **kw):
+        calls["n"] += 1
+        return _stub_batch(prompt_ids, n, good=(calls["n"] == 1))
+
+    monkeypatch.setattr(HFEngine, "generate", fake_gen)
+    monkeypatch.setattr(train, "grade_sample", lambda text, ans: Grade("<answer>good</answer>" in text, "<answer>" in text, "<answer>" in text, "good" if "<answer>good</answer>" in text else ("bad" if "<answer>" in text else None)))
+
+    out = tmp_path / "guard_two_bad"
+    with pytest.raises(SystemExit, match="sampler output looks corrupted.*resume"):
+        train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                    "--steps", "5", "--puzzles-per-step", "2", "--group-size", "2", "--save-every", "1", "--ot-layers", "2"])
+    metrics = [json.loads(l) for l in open(out / "metrics.jsonl", encoding="utf-8")]
+    assert [m["step"] for m in metrics] == [1]
+    assert (out / "checkpoints" / "step_1" / "state.json").exists()
+    assert not (out / "checkpoints" / "step_2").exists()
+    assert not (out / ".train.lock").exists()
+
+
+def test_sampler_guard_restarts_vllm_once_then_recovers_or_stops(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import rollout, train
+    from conlang_rl.grading import Grade
+
+    monkeypatch.setattr(train, "grade_sample", lambda text, ans: Grade("<answer>good</answer>" in text, "<answer>" in text, "<answer>" in text, "good" if "<answer>good</answer>" in text else ("bad" if "<answer>" in text else None)))
+
+    def make_stub_vllm(plan_by_engine):
+        created = []
+        closed = []
+        adapters = []
+
+        class StubVLLM:
+            frees_trainer_memory = False
+
+            def __init__(self, *a, **kw):
+                self.idx = len(created)
+                self.step_calls = 0
+                created.append(self.idx)
+
+            def sleep(self):
+                pass
+
+            def set_adapter(self, path, version):
+                adapters.append((self.idx, str(path), version))
+
+            def generate(self, prompt_ids, n, *a, **kw):
+                seq = plan_by_engine[self.idx]
+                good = seq[min(self.step_calls, len(seq) - 1)]
+                self.step_calls += 1
+                return _stub_batch(prompt_ids, n, good=good)
+
+            def close(self):
+                closed.append(self.idx)
+
+        return StubVLLM, created, closed, adapters
+
+    # (a) Healthy step 1 -> 2 bad batches -> restarts engine cleanly with step-1 adapter -> healthy step 2
+    StubA, created_a, closed_a, adapters_a = make_stub_vllm([[True, False, False], [True]])
+    monkeypatch.setattr(rollout, "VLLMEngine", StubA)
+    out_a = tmp_path / "vllm_recover"
+    train.main(["--model", str(tiny_model), "--out", str(out_a), "--engine", "vllm", "--vllm-memory", "0.5",
+                "--kv-cache-dtype", "auto", "--device", "cpu", "--steps", "2", "--puzzles-per-step", "2",
+                "--group-size", "2", "--save-every", "1", "--ot-layers", "2"])
+    assert created_a == [0, 1] and closed_a == [0, 1]
+    assert any(eng_idx == 1 and ver == 1 and "step_1" in path for eng_idx, path, ver in adapters_a)
+    assert [json.loads(l)["step"] for l in open(out_a / "metrics.jsonl", encoding="utf-8")] == [1, 2]
+
+    # (b) Healthy step 1 -> 2 bad batches -> restarts once -> 2 more bad batches -> stops cleanly preserving step_1
+    StubB, created_b, closed_b, _ = make_stub_vllm([[True, False, False], [False, False]])
+    monkeypatch.setattr(rollout, "VLLMEngine", StubB)
+    out_b = tmp_path / "vllm_fail_after_restart"
+    with pytest.raises(SystemExit, match="sampler output looks corrupted.*after engine restart"):
+        train.main(["--model", str(tiny_model), "--out", str(out_b), "--engine", "vllm", "--vllm-memory", "0.5",
+                    "--kv-cache-dtype", "auto", "--device", "cpu", "--steps", "5", "--puzzles-per-step", "2",
+                    "--group-size", "2", "--save-every", "1", "--ot-layers", "2"])
+    assert created_b == [0, 1] and closed_b == [0, 1]
+    assert (out_b / "checkpoints" / "step_1" / "state.json").exists()
+    assert not (out_b / "checkpoints" / "step_2").exists()
+    assert not (out_b / ".train.lock").exists()
+
+
+def test_no_sampler_guard_disables_guard(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import Grade
+    from conlang_rl.rollout import HFEngine
+
+    assert train.parse_args(["--out", "x"]).no_sampler_guard is False
+    monkeypatch.setattr(HFEngine, "generate", lambda self, prompt_ids, n, *a, **kw: _stub_batch(prompt_ids, n, good=False))
+    monkeypatch.setattr(train, "grade_sample", lambda text, ans: Grade(False, False, False, None))
+
+    out = tmp_path / "guard_off"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--engine", "hf", "--device", "cpu",
+                "--steps", "2", "--puzzles-per-step", "2", "--group-size", "2", "--save-every", "1",
+                "--no-sampler-guard", "--ot-layers", "2"])
+    metrics = [json.loads(l) for l in open(out / "metrics.jsonl", encoding="utf-8")]
+    assert [m["step"] for m in metrics] == [1, 2]
+    assert (out / "checkpoints" / "step_2" / "state.json").exists()

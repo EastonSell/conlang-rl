@@ -90,6 +90,7 @@ def parse_args(argv=None):
     ap.add_argument("--eval-max-tokens", type=int, default=4096, help="max tokens for inline evaluation")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-resume", action="store_true", help="start over even if the run folder has checkpoints")
+    ap.add_argument("--no-sampler-guard", action="store_true", help="disable automatic detection/stop (and vLLM restart) when the sampler outputs degenerate batches")
     return ap.parse_args(argv)
 
 
@@ -116,6 +117,11 @@ def reward_parts(g, no_answer_reward: float, forced: bool = False, forced_penalt
     if g.correct:
         return 1.0, (-forced_penalty if forced else 0.0)
     return 0.0, partial_credit * sim - (forced_penalty if forced else 0.0)
+
+
+def is_degenerate_step(pass_rate: float, answered: float, looped: float) -> bool:
+    """Whether a sampled batch indicates a corrupted/stalled sampler (0 solved with extreme looping or dropped answers)."""
+    return pass_rate == 0.0 and (looped >= 0.5 or answered <= 0.25)
 
 
 def _check_uncheckpointed_vram(config, max_model_len: int, dtype, free_bytes: int, reserve_gib: float = 1.5) -> None:
@@ -398,6 +404,22 @@ def _run_main(args, out: Path) -> None:
     for old_ck in (out / "checkpoints").glob(".old_step_*"):
         shutil.rmtree(old_ck, ignore_errors=True)
 
+    def _make_vllm_engine():
+        sleep = not args.no_vllm_sleep
+        trainer_offloads = sleep and not args.load_in_4bit
+        mem = args.vllm_memory or (vllm_memory_share() if trainer_offloads else 0.40)
+        print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
+        kv = args.kv_cache_dtype or ("fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "auto")
+        try:
+            eng = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
+                             seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=kv,
+                             stop_loops=not args.no_stop_loops, quantization=args.vllm_quantization)
+        except Exception:
+            if kv.startswith("fp8"):
+                print("vLLM failed to start with the fp8 KV cache; run again with --kv-cache-dtype auto", flush=True)
+            raise
+        return eng, kv
+
     engine = None
     metrics_f = None
     samples_f = None
@@ -405,20 +427,7 @@ def _run_main(args, out: Path) -> None:
     kv_label = "hf"
     try:
         if args.engine == "vllm":
-            sleep = not args.no_vllm_sleep
-            trainer_offloads = sleep and not args.load_in_4bit
-            mem = args.vllm_memory or (vllm_memory_share() if trainer_offloads else 0.40)
-            print(f"vLLM takes {mem:.0%} of the GPU's memory", flush=True)
-            kv = args.kv_cache_dtype or ("fp8" if torch.cuda.get_device_capability(0) >= (8, 9) else "auto")
-            kv_label = kv
-            try:
-                engine = VLLMEngine(args.model, max_model_len=args.max_model_len, gpu_memory_utilization=mem, lora_rank=args.lora_r,
-                                    seed=args.seed, sleep=sleep, enforce_eager=args.enforce_eager, kv_cache_dtype=kv,
-                                    stop_loops=not args.no_stop_loops, quantization=args.vllm_quantization)
-            except Exception:
-                if kv.startswith("fp8"):
-                    print("vLLM failed to start with the fp8 KV cache; run again with --kv-cache-dtype auto", flush=True)
-                raise
+            engine, kv_label = _make_vllm_engine()
             engine.sleep()  # the trainer loads next, into the memory vLLM gives back
         policy = Policy(args.model, args.device, dtype, lora_r=args.lora_r, lora_alpha=args.lora_alpha, lr=args.lr,
                         warmup_steps=args.warmup_steps, adapter=str(resume / "adapter") if resume else None,
@@ -435,6 +444,7 @@ def _run_main(args, out: Path) -> None:
         stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, floor=args.bucket_floor,
                               rng_seed=args.seed, prior=prior)
         step = 0
+        active_adapter: Path | None = (resume / "adapter") if resume else None
         if resume:
             policy.load_state_dict(torch.load(resume / "optimizer.pt", map_location=policy.device, weights_only=False))
             stream.load_state_dict(state["stream"])
@@ -481,6 +491,8 @@ def _run_main(args, out: Path) -> None:
         print(f"{args.method}: {args.puzzles_per_step} puzzles x {args.group_size} answers per step, up to {args.max_new_tokens:,} new tokens, model {args.model}")
 
         last_saved_step = step
+        bad_streak = 0
+        sampler_restarts = 0
         if args.eval_every > 0 and step == 0 and not (out / "eval_inline" / "step_0.json").exists():
             run_inline_eval(out, 0, args, policy, engine, free_gpu, eval_puzzles, kv_label=kv_label)
         while not stop_requested and (args.steps == 0 or step < args.steps):
@@ -494,9 +506,6 @@ def _run_main(args, out: Path) -> None:
                 groups = engine.generate(prompt_ids, args.group_size, args.temperature, args.top_p, args.max_new_tokens,
                                          top_k=args.top_k, force_ids=force_ids, answer_tokens=args.answer_tokens)
                 engine.sleep()
-                if free_gpu:
-                    policy.onload()
-                t_gen = time.time() - t0
 
                 rows = []
                 for gi, (p, samples) in enumerate(zip(puzzles, groups)):
@@ -509,6 +518,71 @@ def _run_main(args, out: Path) -> None:
                                      "reward": reward_of(g, args.no_answer_reward, s.forced, args.forced_penalty,
                                                          args.partial_credit, sim),
                                      "r_correct": r_correct, "r_shape": r_shape})
+                n_rows = len(rows)
+                if n_rows and not args.no_sampler_guard:
+                    batch_pass = sum(r["grade"].correct for r in rows) / n_rows
+                    batch_ans = sum(r["grade"].answered for r in rows) / n_rows
+                    batch_loop = sum(r["sample"].finish_reason == "repetition" for r in rows) / n_rows
+                    if is_degenerate_step(batch_pass, batch_ans, batch_loop):
+                        bad_streak += 1
+                        batch_toks = round(statistics.fmean(len(r["sample"].completion_ids) for r in rows))
+                        batch_tps = round(sum(len(r["sample"].completion_ids) for r in rows) / max(time.time() - t0, 1e-9))
+                        print(
+                            f"Warning: degenerate batch after step {step} (streak {bad_streak}/2 | "
+                            f"pass {batch_pass:.3f} | answered {batch_ans:.2f} | looped {batch_loop:.2f} | "
+                            f"{batch_toks:,} tok | {batch_tps:,} tok/s); skipping update.",
+                            flush=True,
+                        )
+                        if stop_requested:
+                            if step > last_saved_step and step > 0:
+                                stream.load_state_dict(prev_stream_state)
+                                ck = _save_ckpt(step)
+                                last_saved_step = step
+                                print(f"saved last completed checkpoint {ck}", flush=True)
+                            break
+                        if bad_streak < 2:
+                            continue
+                        if args.engine == "vllm" and sampler_restarts < 1:
+                            sampler_restarts += 1
+                            bad_streak = 0
+                            print("Warning: sampler guard restarting vLLM engine (attempt 1/1)...", flush=True)
+                            try:
+                                engine.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            engine = None
+                            if args.device == "cuda":
+                                torch.cuda.empty_cache()
+                            try:
+                                engine, kv_label = _make_vllm_engine()
+                                engine.sleep()
+                                if active_adapter is not None:
+                                    engine.set_adapter(active_adapter, step)
+                            except KeyboardInterrupt:
+                                raise
+                            except Exception as exc:
+                                last_ckpt = latest_checkpoint(out)
+                                hint = (
+                                    f"Last good checkpoint preserved at {last_ckpt}; re-run without --no-resume to resume from it."
+                                    if last_ckpt else "No checkpoint saved for the bad steps."
+                                )
+                                raise SystemExit(f"Stopping: sampler output looks corrupted and vLLM restart failed ({exc}). {hint}") from exc
+                            continue
+                        last_ckpt = latest_checkpoint(out)
+                        hint = (
+                            f"Last good checkpoint preserved at {last_ckpt}; re-run without --no-resume to resume from it"
+                            if last_ckpt else "No checkpoint saved for the bad steps"
+                        )
+                        after = " after engine restart" if sampler_restarts else ""
+                        raise SystemExit(
+                            f"Stopping: sampler output looks corrupted (2 consecutive degenerate batches{after}; "
+                            f"last batch pass {batch_pass:.3f}, answered {batch_ans:.2f}, looped {batch_loop:.2f}). "
+                            f"{hint} (or pass --no-sampler-guard to disable this check)."
+                        )
+                bad_streak = 0
+                if free_gpu:
+                    policy.onload()
+                t_gen = time.time() - t0
                 by_bucket = defaultdict(list)
                 for gi, p in enumerate(puzzles):
                     by_bucket[p["bucket"]].append(statistics.fmean(float(r["grade"].correct) for r in rows if r["group"] == gi))
@@ -583,6 +657,7 @@ def _run_main(args, out: Path) -> None:
             step += 1
             adapter_dir = out / "adapters" / f"step_{step}"
             policy.save_adapter(adapter_dir)
+            active_adapter = adapter_dir
             engine.set_adapter(adapter_dir, step)
             recent_adapters.append(adapter_dir)
             while len(recent_adapters) > 2:  # vLLM loads the newest at the next step; older ones can go
