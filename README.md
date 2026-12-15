@@ -184,8 +184,23 @@ reasoning cost accuracy, most of it on grammar puzzles (0.221 to 0.158).
 | run 3 | run 2 plus `--partial-credit 0.5 --shaping-weight 1.5 --shaping-advantage centered` | 0.115 | 0.108 |
 
 Run 2 kept its answer length. Run 3's partial credit made 15 of 16 groups informative instead of 5 or 6, but exact
-answers did not improve. No run has solved an olympiad puzzle on the benchmark (0 of 240). Run 2 is being continued
-to 240 steps. Until a run shows a gain outside its confidence interval, treat the speed figures below as speed only.
+answers did not improve. No run has solved an olympiad puzzle on the benchmark (0 of 240).
+
+**Run 2 continued to step 231: the best checkpoint so far, still inside its confidence interval.** Same settings,
+resumed from step 80:
+
+| run 2 checkpoint | accuracy | change from start (95% CI) | puzzles better / worse | median answer tokens | at the token limit |
+|---|---|---|---|---|---|
+| step 160 | 0.121 | +1.0 pts (-0.9 to +3.0) | 11 / 6 | 2,698 | 11% |
+| step 230 | 0.133 | +2.3 pts (-0.2 to +4.8) | 21 / 9 | 5,021 | 31% |
+
+Step 230's adapter is in the `run2-step230` release of this repository. Its answers are longer than the starting
+model's, so it gains under an unlimited budget and may not under a tight one. The run was meant to reach step 240,
+but from step 232 the sampler returned garbage (pass 0.000, about 90% of answers stopped as loops, 212 tokens/s
+instead of about 3,300). The trainer skipped those steps, so the adapter saved at step 240 is the step-231 adapter
+and is healthy; the fault was in the sampling engine, most likely after the GPU was shared with another program, and
+has not been reproduced. Until a run shows a gain outside its confidence interval, treat the speed figures below as
+speed only.
 
 ## Speed
 
