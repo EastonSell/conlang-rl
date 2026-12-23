@@ -3,8 +3,8 @@
 Reinforcement learning on translation puzzles in invented languages, with no fixed dataset: every step draws brand-new
 puzzles from the [conlang puzzle generator](https://huggingface.co/datasets/EastonS/conlang-translation-puzzles), and
 the generator's exact checker is the reward. Training starts from
-[EastonS/qwen3-1.7b-conlang](https://huggingface.co/EastonS/qwen3-1.7b-conlang) (Qwen3-1.7B fine-tuned on reasoning
-traces; 11.0% on the benchmark) and trains a new LoRA adapter on top.
+[EastonS/qwen3-1.7b-conlang@v1-sft](https://huggingface.co/EastonS/qwen3-1.7b-conlang/tree/v1-sft) (Qwen3-1.7B
+fine-tuned on reasoning traces; 11.0% on the benchmark; the repo's `main` branch already has run 2's RL merged in) and trains a new LoRA adapter on top.
 
 Two methods, identical except for the reward:
 
@@ -117,7 +117,7 @@ norm; and the minutes spent sampling (with tokens per second) and training.
 | `runs/<name>/eval/step_N.json` | benchmark score of checkpoint N (`step_0` is the starting model), with every answer next to it |
 
 To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter` with peft on top of
-`EastonS/qwen3-1.7b-conlang`.
+`EastonS/qwen3-1.7b-conlang`, `revision="v1-sft"`. On the `main` branch it would apply run 2's update twice.
 
 ## Settings worth knowing
 
@@ -135,7 +135,7 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 | `--kl-coef` | 0 | the writeup used 0.015; costs one more forward pass per answer |
 | `--vllm-memory` | all free memory less 1.5 GB | share of the 5070 Ti that vLLM takes while sampling; memory the display uses is left alone |
 | `--kv-cache-dtype` | `fp8` on RTX 40 series and newer, else `auto` | `fp8` stores the answers in progress at half the size: 1.9 times the tokens per second on the 5070 Ti, with no difference in accuracy over 256 sampled answers. Its kernel is compiled on first use (about a minute, then cached) with the CUDA compiler that came with the pinned packages. `auto` keeps the model's own type |
-| `--model` | `EastonS/qwen3-1.7b-conlang` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B` |
+| `--model` | `EastonS/qwen3-1.7b-conlang@v1-sft` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B`; `repo@version` picks a branch, tag or commit |
 
 If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.7) or `--max-new-tokens`, or add `--enforce-eager`.
 
@@ -156,6 +156,27 @@ MLP).
 
 The writeup reports few tasks and seeds, so treat Grad-OT as an experiment: compare its benchmark scores against
 `grpo` at the same step counts before trusting it.
+
+## Worked solutions
+
+`conlang_rl/worked.py` writes step-by-step solutions to fresh puzzles, as data for supervised fine-tuning. A program
+writes them from the generator's own rules, on the CPU, with no model and no API calls:
+
+```bash
+.venv/bin/python -m conlang_rl.worked --count 10000 --out data/worked.jsonl
+```
+
+```bash
+.venv/bin/python -m conlang_rl.worked --show 7000003 --mode olympiad --direction to_language
+```
+
+They are meant for the puzzles RL cannot reach: the starting model was fine-tuned on 50 olympiad solutions and has
+never solved an olympiad puzzle on the benchmark, so those groups give no signal. A solution argues only from its
+prompt. In olympiad mode each root, affix, sound change and order rule is cited from an example sentence that shows it,
+and each affix from a second word too; about 9% of olympiad puzzles are dropped because their examples leave a form
+open. The first command spreads its puzzles evenly over the 12 buckets and never uses a language of the benchmark's
+kind. Over 29,019 puzzles, all 27,752 solutions passed the benchmark's checker. Median length is 270 to 590 tokens by
+bucket, and the longest measured was 1,716. No model has been trained on them yet.
 
 ## Results so far
 
@@ -248,4 +269,5 @@ tiny random model.
 - `conlang_rl/train.py`: the RL loop. `policy.py`: the LoRA model, log-probabilities, gradient sketches and updates.
   `rollout.py`: vLLM sampling with the adapter hot-loaded each step. `grad_ot.py`, `advantages.py`, `grading.py`,
   `puzzles.py`: the pieces above.
+- `conlang_rl/worked.py`: worked solutions. `models.py`: the starting model and its version.
 - `conlang_rl/evaluate.py`: benchmark scoring. `report.py`: run comparison. `check.py`: GPU check.

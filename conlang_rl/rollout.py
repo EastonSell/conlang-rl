@@ -12,6 +12,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from .models import split_model
+
 FORCE_TEXT = "\n\nI am out of time, so I will give my best answer now.\n</think>\n\n"
 
 
@@ -209,8 +211,9 @@ class VLLMEngine(Engine):
                 print("This vLLM cannot stop looping answers; --stop-loops has no effect")
 
         extra_llm = {"quantization": quantization} if quantization else {}
+        repo, revision = split_model(model)
         self.llm = LLM(
-            model=model, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
+            model=repo, revision=revision, tokenizer_revision=revision, dtype=dtype, max_model_len=max_model_len, gpu_memory_utilization=gpu_memory_utilization,
             enable_lora=True, max_lora_rank=lora_rank, max_loras=1, seed=seed, enable_prefix_caching=True,
             enable_sleep_mode=sleep, enforce_eager=enforce_eager, kv_cache_dtype=kv_cache_dtype, **extra_llm,
         )

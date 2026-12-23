@@ -15,12 +15,12 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from .train import DEFAULT_MODEL
+from .models import DEFAULT_MODEL, run_model, split_model
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("--model", default=None, help=f"base model (default: the run's model with --watch, else {DEFAULT_MODEL})")
+    ap.add_argument("--model", default=None, help=f"base model, as repo, repo@version or folder (default: the run's model with --watch, else {DEFAULT_MODEL})")
     ap.add_argument("--adapter", default=None, help="a LoRA adapter folder to score on top of --model")
     ap.add_argument("--watch", default=None, help="an RL run folder: score the starting model, then every checkpoint as it appears")
     ap.add_argument("--once", action="store_true", help="with --watch: score step_0 and all unscored checkpoints sequentially, then exit")
@@ -96,7 +96,8 @@ class Scorer:
             self.puzzles = all_puzzles[: args.limit]
         else:
             self.puzzles = all_puzzles
-        tok = AutoTokenizer.from_pretrained(model)
+        repo, revision = split_model(model)
+        tok = AutoTokenizer.from_pretrained(repo, revision=revision)
         self.prompts = []
         for p in self.puzzles:
             msgs = [{"role": "user", "content": p["prompt"]}]
@@ -111,7 +112,7 @@ class Scorer:
             kw["kv_cache_dtype"] = args.kv_cache_dtype
         if args.enforce_eager:
             kw["enforce_eager"] = True
-        self.llm = LLM(model=model, dtype=dtype, max_model_len=args.max_model_len, gpu_memory_utilization=args.memory,
+        self.llm = LLM(model=repo, revision=revision, tokenizer_revision=revision, dtype=dtype, max_model_len=args.max_model_len, gpu_memory_utilization=args.memory,
                        seed=args.seed, enable_prefix_caching=True, **kw)
         self.params = SamplingParams(n=args.n, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, max_tokens=args.max_tokens)
         self.lora_id = 0
@@ -166,7 +167,7 @@ def main(argv=None) -> None:
     if args.watch:
         run = Path(args.watch)
         config = json.loads((run / "config.json").read_text()) if (run / "config.json").exists() else {}
-        model = args.model or config.get("model", DEFAULT_MODEL)
+        model = args.model or run_model(config)
         lora_rank = config.get("lora_r", args.lora_rank)
         enable_thinking = (not args.no_thinking) and (not config.get("no_thinking", False))
         out = Path(args.out) if args.out else run / "eval"
