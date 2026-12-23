@@ -18,7 +18,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_MODEL = "EastonS/qwen3-1.7b-conlang"
+from .models import DEFAULT_MODEL
+
 # DEFAULT_MODEL's accuracy on the benchmark's 240 puzzles per bucket (complete rescoring on the 5070 Ti: 2 samples each,
 # 0.6 / 0.95 / 20, 7,168 tokens; eval/complete/results.json in the model repo): the stream's starting pass rates, so the
 # first steps already lean toward puzzles it can sometimes solve.
@@ -34,7 +35,7 @@ DEFAULT_MODEL_PASS_RATE = {
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="starting model (Hugging Face repo or folder); RL trains a new LoRA on top")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="starting model (Hugging Face repo, repo@version, or folder); RL trains a new LoRA on top")
     ap.add_argument("--out", required=True, help="run folder: metrics, samples, adapters, checkpoints")
     ap.add_argument("--method", choices=("grpo", "grad-ot"), default="grpo", help="grad-ot adds the Grad-OT reward bonus; everything else is identical")
     ap.add_argument("--steps", type=int, default=0, help="stop after this many steps (0: run until stopped)")

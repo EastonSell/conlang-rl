@@ -7,6 +7,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from .grad_ot import countsketch
+from .models import split_model
 
 LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 SKETCH_MODULES = {"attn": ("q_proj", "k_proj", "v_proj", "o_proj"), "all": LORA_TARGETS}
@@ -88,7 +89,8 @@ class Policy:
             if not _fused_attention_works(self.device, dtype):
                 torch.backends.cuda.enable_math_sdp(True)
                 print("No fused attention kernel for this GPU and dtype: using the math kernel, which needs more memory on long answers")
-        self.tok = AutoTokenizer.from_pretrained(model_name)
+        repo, revision = split_model(model_name)
+        self.tok = AutoTokenizer.from_pretrained(repo, revision=revision)
         load_kwargs: dict = {"dtype": dtype, "attn_implementation": "sdpa"}
         if load_in_4bit:
             if importlib.util.find_spec("bitsandbytes") is None:
@@ -102,7 +104,7 @@ class Policy:
                 bnb_4bit_compute_dtype=dtype,
             )
             load_kwargs["device_map"] = {"": self.device}
-        base = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+        base = AutoModelForCausalLM.from_pretrained(repo, revision=revision, **load_kwargs)
         base.config.use_cache = False
         if not load_in_4bit:
             base.to(self.device)

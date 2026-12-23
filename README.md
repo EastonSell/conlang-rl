@@ -3,8 +3,8 @@
 Reinforcement learning on translation puzzles in invented languages, with no fixed dataset: every step draws brand-new
 puzzles from the [conlang puzzle generator](https://huggingface.co/datasets/EastonS/conlang-translation-puzzles), and
 the generator's exact checker is the reward. Training starts from
-[EastonS/qwen3-1.7b-conlang](https://huggingface.co/EastonS/qwen3-1.7b-conlang) (Qwen3-1.7B fine-tuned on reasoning
-traces; 11.0% on the benchmark) and trains a new LoRA adapter on top.
+[EastonS/qwen3-1.7b-conlang@v1-sft](https://huggingface.co/EastonS/qwen3-1.7b-conlang/tree/v1-sft) (Qwen3-1.7B
+fine-tuned on reasoning traces; 11.0% on the benchmark; the repo's `main` branch already has run 2's RL merged in) and trains a new LoRA adapter on top.
 
 Two methods, identical except for the reward:
 
@@ -117,7 +117,7 @@ norm; and the minutes spent sampling (with tokens per second) and training.
 | `runs/<name>/eval/step_N.json` | benchmark score of checkpoint N (`step_0` is the starting model), with every answer next to it |
 
 To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter` with peft on top of
-`EastonS/qwen3-1.7b-conlang`.
+`EastonS/qwen3-1.7b-conlang`, `revision="v1-sft"`. On the `main` branch it would apply run 2's update twice.
 
 ## Settings worth knowing
 
@@ -135,7 +135,7 @@ To use a trained adapter elsewhere, load `runs/<name>/checkpoints/step_N/adapter
 | `--kl-coef` | 0 | the writeup used 0.015; costs one more forward pass per answer |
 | `--vllm-memory` | all free memory less 1.5 GB | share of the 5070 Ti that vLLM takes while sampling; memory the display uses is left alone |
 | `--kv-cache-dtype` | `fp8` on RTX 40 series and newer, else `auto` | `fp8` stores the answers in progress at half the size: 1.9 times the tokens per second on the 5070 Ti, with no difference in accuracy over 256 sampled answers. Its kernel is compiled on first use (about a minute, then cached) with the CUDA compiler that came with the pinned packages. `auto` keeps the model's own type |
-| `--model` | `EastonS/qwen3-1.7b-conlang` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B` |
+| `--model` | `EastonS/qwen3-1.7b-conlang@v1-sft` | any Qwen3 model, e.g. `Qwen/Qwen3-0.6B`; `repo@version` picks a branch, tag or commit |
 
 If you run out of GPU memory, lower `--vllm-memory` (e.g. 0.7) or `--max-new-tokens`, or add `--enforce-eager`.
 
@@ -156,6 +156,40 @@ MLP).
 
 The writeup reports few tasks and seeds, so treat Grad-OT as an experiment: compare its benchmark scores against
 `grpo` at the same step counts before trusting it.
+
+## Worked solutions
+
+`conlang_rl/worked.py` writes step-by-step solutions to fresh puzzles, as data for supervised fine-tuning. A program
+writes them from the generator's own rules, on the CPU, with no model and no API calls:
+
+```bash
+.venv/bin/python -m conlang_rl.worked --count 10000 --out data/worked.jsonl
+```
+
+```bash
+.venv/bin/python -m conlang_rl.worked --show 7000003 --mode olympiad --direction to_language
+```
+
+They are meant for the puzzles RL cannot reach: the starting model was fine-tuned on 50 olympiad solutions and has
+never solved an olympiad puzzle on the benchmark, so those groups give no signal. A solution argues only from its
+prompt. In olympiad mode each root, affix, sound change and order rule is cited from an example sentence that shows it,
+and each affix from a second word too; about 9% of olympiad puzzles are dropped because their examples leave a form
+open. The first command spreads its puzzles evenly over the 12 buckets and never uses a language of the benchmark's
+kind. Over 29,019 puzzles, all 27,752 solutions passed the benchmark's checker. Median length is 270 to 590 tokens by
+bucket, and the longest measured was 1,716.
+
+Fine-tune a new adapter on them, then score it on new puzzles:
+
+```bash
+.venv/bin/python -m conlang_rl.sft --data data/worked.jsonl --out runs/sft-1
+```
+
+```bash
+.venv/bin/python -m conlang_rl.evaluate --gpu largest --fresh 240 --n 2 --adapter runs/sft-1/checkpoints/step_625/adapter --out runs/sft-1/fresh
+```
+
+`--fresh 240` draws puzzles with the benchmark's balance and its held-out kind of language, but none of its puzzles, so
+models can be compared without choosing on the benchmark. `worked --olympiad 0.7` makes 70% of the solutions olympiad.
 
 ## Results so far
 
@@ -201,6 +235,23 @@ instead of about 3,300). The trainer skipped those steps, so the adapter saved a
 and is healthy; the fault was in the sampling engine, most likely after the GPU was shared with another program, and
 has not been reproduced. Until a run shows a gain outside its confidence interval, treat the speed figures below as
 speed only.
+
+**On fresh puzzles, run 2's gain mostly disappears, and worked solutions do about as well with far shorter answers.**
+All three models on the same 240 fresh puzzles, 2 samples each, 7,168 tokens, `--kv-cache-dtype fp8`:
+
+| | `v1-sft` | run 2, step 230 (merged) | `v1-sft` + worked solutions |
+|---|---|---|---|
+| accuracy (95% CI) | 0.102 (± 0.035) | 0.108 (± 0.035) | 0.125 (± 0.039) |
+| grammar, right answers of 240 | 49 | 51 | 54 |
+| olympiad, right answers of 240 | 0 | 1 | 6 |
+| at the token limit | 21% | 28% | 0% |
+| median answer tokens | 3,349 | 4,676 | 394 |
+
+Paired by puzzle, run 2 is +0.6 points over `v1-sft` (95% CI -2.4 to +3.6), so part of its benchmark gain probably came
+from choosing step 230 on the benchmark. The third model is one pass over 10,000 worked solutions, 70% of them olympiad
+(625 steps of 16, learning rate 1e-4, 55 minutes on the 5070 Ti). It is +2.3 points over `v1-sft` (-1.4 to +6.0) and
++1.7 over run 2 (-2.1 to +5.5): not a proven gain overall. Its 6 olympiad answers come from 5 puzzles, all in Latin
+letters and into English. It has not been scored on the benchmark.
 
 ## Speed
 
@@ -248,4 +299,6 @@ tiny random model.
 - `conlang_rl/train.py`: the RL loop. `policy.py`: the LoRA model, log-probabilities, gradient sketches and updates.
   `rollout.py`: vLLM sampling with the adapter hot-loaded each step. `grad_ot.py`, `advantages.py`, `grading.py`,
   `puzzles.py`: the pieces above.
+- `conlang_rl/worked.py`: worked solutions. `sft.py`: fine-tuning on them. `models.py`: the starting
+  model and its version.
 - `conlang_rl/evaluate.py`: benchmark scoring. `report.py`: run comparison. `check.py`: GPU check.

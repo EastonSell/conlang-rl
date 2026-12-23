@@ -17,6 +17,7 @@ BENCHMARK_REVISION = "87abf8ca7c23e6f0133f7384c84ba24e01374a7e"
 BENCHMARK_FILE = "data/test-00000-of-00001.parquet"
 PER_CELL = {"latin": 30, "hebrew": 15, "arabic": 15}
 SAMPLE_SALT = "conlang-kaggle-v1"
+FRESH_SEED = 3 * 10**9  # past the published dataset, RL (from 10**9) and worked solutions (from 2 * 10**9)
 
 
 def bucket_name(bucket) -> str:
@@ -102,6 +103,25 @@ def benchmark_puzzles() -> list[dict]:
                for r in sample.to_dict("records")]
     assert len(puzzles) == 240 and len({p["puzzle_id"] for p in puzzles}) == 240
     return puzzles
+
+
+def fresh_puzzles(count: int = 240, first_seed: int = FRESH_SEED) -> list[dict]:
+    """New puzzles with the benchmark's balance and its held-out kind of language, but none of its puzzles: for
+    choosing between models without choosing on the benchmark. Training never draws these languages."""
+    total = 4 * sum(PER_CELL.values())
+    if count <= 0 or any(count * n % total for n in PER_CELL.values()):
+        raise ValueError(f"{count} puzzles cannot keep the benchmark's balance; use a multiple of 16")
+    out, seed = [], first_seed
+    for mode, script, direction in BUCKETS:
+        left = count * PER_CELL[script] // total
+        while left:
+            puzzle = gen.build_puzzle(seed, mode, direction, script)
+            seed += 1
+            if puzzle and puzzle["split"] == "test":
+                out.append({"puzzle_id": puzzle["id"], "seed": puzzle["seed"], "script": script, "mode": mode,
+                            "direction": direction, "prompt": puzzle["prompt"], "answers": list(puzzle["answers"])})
+                left -= 1
+    return out
 
 
 def stratified_benchmark_sample(puzzles: list[dict], limit: int) -> list[dict]:
