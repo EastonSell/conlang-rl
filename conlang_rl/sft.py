@@ -104,7 +104,7 @@ def main(argv=None) -> None:
                     if not torch.isfinite(part):
                         raise SystemExit(f"Stopping at step {step + 1}: non-finite loss")
                     part.backward()
-                    loss += float(part)
+                    loss += float(part.detach())
                 lr = policy.sched.get_last_lr()[0]
                 grad_norm, stepped = policy._step_optimizer(1.0)
                 policy.sched.step()
