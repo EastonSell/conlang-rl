@@ -594,7 +594,8 @@ def row(job: tuple[int, tuple]) -> dict | None:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--count", type=int, default=10_000, help="solutions to write, spread evenly over the 12 buckets")
+    ap.add_argument("--count", type=int, default=10_000, help="solutions to write")
+    ap.add_argument("--olympiad", type=float, default=0.5, help="share of them that are olympiad puzzles")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--start", type=int, default=FIRST_SEED, help="first generator seed")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
@@ -613,7 +614,13 @@ def main(argv=None) -> None:
         raise SystemExit("--out is required")
     if args.out.exists():
         raise SystemExit(f"{args.out} already exists; choose another name")
-    left = {b: args.count // len(BUCKETS) + (i < args.count % len(BUCKETS)) for i, b in enumerate(BUCKETS)}
+    if not 0 <= args.olympiad <= 1:
+        raise SystemExit("--olympiad is a share between 0 and 1")
+    olympiad = round(args.count * args.olympiad)
+    left = {}
+    for mode, share in (("grammar", args.count - olympiad), ("olympiad", olympiad)):
+        buckets = [b for b in BUCKETS if b[0] == mode]
+        left |= {b: share // len(buckets) + (i < share % len(buckets)) for i, b in enumerate(buckets)}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     partial = args.out.with_name(args.out.name + ".tmp")
     seed = args.start

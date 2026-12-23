@@ -37,6 +37,7 @@ def parse_args(argv=None):
     ap.add_argument("--enforce-eager", action="store_true", help="disable CUDA graphs in vLLM (less VRAM, slower)")
     ap.add_argument("--lora-rank", type=int, default=32)
     ap.add_argument("--limit", type=int, default=0, help="score only the first N puzzles (0: all 240)")
+    ap.add_argument("--fresh", type=int, default=0, metavar="N", help="score N new puzzles of the benchmark's kind instead of the benchmark (a multiple of 16)")
     ap.add_argument("--stratified", action="store_true", help="when --limit > 0, draw a stratified sample across all cells")
     ap.add_argument("--no-thinking", action="store_true", help="disable thinking mode in chat template")
     ap.add_argument("--poll", type=int, default=120, help="seconds between looks for new checkpoints")
@@ -78,7 +79,7 @@ class Scorer:
 
         from transformers import AutoTokenizer
 
-        from .puzzles import benchmark_puzzles, stratified_benchmark_sample
+        from .puzzles import benchmark_puzzles, fresh_puzzles, stratified_benchmark_sample
         from .rollout import cuda_tools_for_jit, vllm_dtype
 
         dtype = vllm_dtype()
@@ -89,7 +90,7 @@ class Scorer:
         from vllm import LLM, SamplingParams
 
         self.args = args
-        all_puzzles = benchmark_puzzles()
+        all_puzzles = fresh_puzzles(args.fresh) if args.fresh else benchmark_puzzles()
         if args.limit and args.stratified:
             self.puzzles = stratified_benchmark_sample(all_puzzles, args.limit)
         elif args.limit:
