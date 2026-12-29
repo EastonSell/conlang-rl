@@ -20,6 +20,23 @@ Progress is measured on the 240 puzzles of the Kaggle benchmark
 [Conlang Translation Puzzles](https://www.kaggle.com/benchmarks/eastonsell/conlang-translation-puzzles), graded
 exactly as the Kaggle notebooks graded the fine-tuned models.
 
+## The models
+
+Small Qwen3 models trained to translate languages they have never seen, from a grammar, a word list and a few examples.
+**[Try the live demo](https://huggingface.co/spaces/EastonS/read-an-invented-language)**, or see
+[all of them in one place](https://huggingface.co/collections/EastonS/conlang-small-models-that-read-invented-languages-6b32dbf20444e0ac9af36de8).
+
+| Model | 240-puzzle benchmark | 2,176 new puzzles | Small files for Ollama and llama.cpp |
+|---|---|---|---|
+| [Qwen3-4B Conlang](https://huggingface.co/EastonS/qwen3-4b-conlang) | **24.8%** ± 4.7 | **26.2%** ± 1.7 | [GGUF](https://huggingface.co/EastonS/qwen3-4b-conlang-GGUF) |
+| [Qwen3-1.7B Conlang v3](https://huggingface.co/EastonS/qwen3-1.7b-conlang-v3) | 17.7% ± 4.2 | 21.7% ± 1.6 | [GGUF](https://huggingface.co/EastonS/qwen3-1.7b-conlang-v3-GGUF) |
+| [Qwen3-1.7B Conlang v2](https://huggingface.co/EastonS/qwen3-1.7b-conlang-v2) | 14.2% ± 3.8 | 17.9% ± 1.4 | |
+| [Qwen3-1.7B Conlang v1](https://huggingface.co/EastonS/qwen3-1.7b-conlang) | 14.6% ± 4.0 | | |
+| Qwen3-1.7B, before training | 0.4% | | |
+
+± is a 95% confidence interval over puzzles. v3 and the 4B came from longer runs than the ones described below, with newer
+code that is not in this branch yet; their model pages say how they were made.
+
 ## Each step
 
 1. Draw 16 fresh puzzles from the generator. Puzzles of the benchmark's word-order and case combinations (the test
