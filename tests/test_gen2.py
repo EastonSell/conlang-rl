@@ -1,0 +1,166 @@
+"""Version two of the generator: every rule is stated, every sign is in the key, and the grader sees what matters."""
+import random
+import unicodedata
+
+import pytest
+
+from conlang_rl import conlang_gen2 as gen
+from conlang_rl.plain_english import english_task
+from conlang_rl.writing import Orthography, Word, world
+
+LANGUAGES = range(20_000_000, 20_000_250)
+
+
+def languages(size=1):
+    for seed in LANGUAGES:
+        try:
+            yield gen.random_language(seed, size=size)
+        except gen.Exhausted:
+            pass
+
+
+# the grader
+
+@pytest.mark.parametrize('one, other', [
+    ('ka\u0304\u0301ta', 'ka\u0304ta'), ('k\u0254\u0300', 'k\u0254\u0301'), ('kr\u0329ta', 'krta'), ('\u0915\u0941', '\u0915\u0947'),
+    ('\u0915', '\u0915\u094d'), ('\u0e01\u0e34', '\u0e01\u0e38'), ('k\u02b0a', 'kha'), ('𑀓𑀺', '𑀓𑀼'), ('か', 'が'), ('BALAM-ma', 'ba-la-ma')])
+def test_grader_tells_apart(one, other):
+    assert gen.normalize(one) != gen.normalize(other)
+
+
+@pytest.mark.parametrize('one, other', [
+    ('The dogs sleep.', 'the dogs sleep'), ("the king\u2019s dog", "the king's dog"), ('ka\u0301ta', 'k\u00e1ta'), ('שלום', 'שָׁלוֹם'), ('λογος', 'λογοσ'),
+    ('𐤀𐤁𐤟𐤂', '𐤀𐤁 𐤂')])
+def test_grader_forgives(one, other):
+    assert gen.normalize(one) == gen.normalize(other)
+
+
+def test_running_text_ignores_spaces():
+    puzzle = {'answers': ['𓊪𓉔𓀀𓅱'], 'direction': 'to_language', 'spaces': False}
+    assert gen.check(puzzle, '<answer>𓊪𓉔𓀀 𓅱</answer>')
+    assert not gen.check(puzzle, '<answer>𓊪𓉔𓀀</answer>')
+
+
+# the grammar text
+
+def test_grammar_states_every_marker():
+    for language in languages():
+        text = '\n'.join(gen.sketch(language))
+        for name, marker in language.markers.items():
+            if name == 'number link' and not language.vocabulary.larger:
+                continue
+            if marker.form and marker.place != 'tone change':
+                parts = [marker.form] if marker.place != 'vowel change' else [[v] for v in marker.form]
+                for form in parts + ([marker.other] if marker.other else []):
+                    assert language.show(form) in text, (language.seed, name, marker)
+
+
+def test_twins_differ_only_where_they_should():
+    found = 0
+    for seed in range(21_000_000, 21_000_150):
+        pair = gen.build_twins(seed)
+        if not pair:
+            continue
+        found += 1
+        assert pair[0]['english'] == pair[1]['english'] and not set(pair[0]['answers']) & set(pair[1]['answers'])
+        documents = []
+        for puzzle in pair:
+            lines = puzzle['prompt'].split('\n')
+            documents.append([x for x in lines if x.startswith('- ') and not x.startswith('- Writing') or x.startswith('Glossary')])
+        changed = set(documents[0]) ^ set(documents[1])
+        assert 1 <= len(changed) <= 8, (seed, pair[0]['twin_rule'], changed)
+    assert found > 80
+
+
+# puzzles
+
+def test_every_sign_and_word_is_in_the_prompt():
+    checked = 0
+    for seed in range(22_000_000, 22_000_400):
+        puzzle = gen.build_puzzle(seed, 'grammar', 'to_language')
+        if not puzzle:
+            continue
+        before = puzzle['prompt'].rsplit('\n\nTranslate into', 1)[0]
+        for answer in puzzle['answers'][:2]:
+            if puzzle['script'] not in ('hangul', 'latin'):  # Hangul blocks are put together; Latin capitals start names
+                missing = set(unicodedata.normalize('NFD', answer.rstrip('?'))) - set(unicodedata.normalize('NFD', before))
+                assert not missing, (seed, puzzle['script'], missing)
+        checked += 1
+    assert checked > 350
+
+
+def test_answers_are_accepted_and_puzzles_repeat():
+    for seed in range(23_000_000, 23_000_060):
+        for mode in ('grammar', 'olympiad'):
+            puzzle = gen.build_puzzle(seed, mode)
+            if puzzle:
+                assert gen.build_puzzle(seed, mode) == puzzle
+                assert all(gen.check(puzzle, f'x<answer>{a}</answer>') for a in puzzle['answers'])
+                assert not gen.check(puzzle, '<answer>no</answer>')
+
+
+def test_examples_show_every_fact_an_olympiad_puzzle_needs():
+    done = 0
+    for seed in range(24_000_000, 24_000_060):
+        try:
+            language = gen.random_language(seed)
+        except gen.Exhausted:
+            continue
+        rng = gen.pick(seed, 'puzzle')
+        target = gen.random_clause(rng, language)
+        needed = gen.realize(language, target)[1]
+        examples = gen.choose_examples(rng, language, target, needed, 'olympiad')
+        if examples:
+            shown = set()
+            for clause, order in examples:
+                shown |= gen.realize(language, clause, order)[1]
+            assert needed <= shown
+            done += 1
+    assert done > 30
+
+
+def test_every_script_writes_and_explains_itself():
+    consonants, vowels = 'p t k b d m n s l r w j'.split(), 'a e i u'.split()
+    for name in world()['scripts']:
+        writing = Orthography(name, random.Random(1), consonants, vowels, [])
+        word = Word('dog', 'animal', 'dog', [(s, '') for s in 'katim'])
+        used = {}
+        assert writing.spell(word, used)
+        assert all(writing.key(used))
+
+
+def test_every_historical_language_gives_a_puzzle():
+    for entry in world()['languages']:
+        if entry['historical']:
+            assert any(gen.build_puzzle(seed, 'grammar', language=entry['name']) for seed in range(5)), entry['name']
+
+
+def test_version_one_benchmark_stays_unseen():
+    for seed in range(25_000_000, 25_000_300):
+        puzzle = gen.build_puzzle(seed, 'grammar')
+        if puzzle and puzzle['split'] == 'train':
+            order = 'free' if puzzle['typology']['free_order'] else puzzle['typology']['order']
+            assert (order, puzzle['typology']['case']) not in gen.HELD_OUT_ORDERS
+
+
+# lessons
+
+def test_lessons():
+    for seed in range(26_000_000, 26_000_015):
+        lesson = gen.build_lesson(seed)
+        if not lesson:
+            continue
+        assert 'Glossary' in lesson['document'] and len(lesson['tasks']) >= 20
+        for task in lesson['tasks']:
+            if task['task'] == 'text':
+                assert task['text']
+            else:
+                assert task['answers'] and '<answer>' in task['prompt']
+                assert 'Grammar of' not in task['prompt']  # closed book
+
+
+def test_plain_english_answers():
+    rng = random.Random(0)
+    for _ in range(500):
+        task = english_task(rng)
+        assert task['answers'][0] and task['prompt']
