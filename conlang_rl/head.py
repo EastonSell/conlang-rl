@@ -88,6 +88,7 @@ class Head(nn.Module):
         self.config = {"hidden": hidden, "layers": layers, "shapes": {k: list(v) for k, v in shapes.items()}, "rank": rank, "width": width,
                        "depth": depth, "heads": heads, "taps": taps or middle(layers), "rules": rules or {}}
         self.names, self.layers, self.rank = list(shapes), layers, rank
+        self.shared = rank // 2  # ranks that are the same for every language; the others are written from the document
         self.tap_layers = self.config["taps"]  # it reads the model's hidden states after these layers
         self.taps = nn.ModuleList(nn.Linear(hidden, width) for _ in self.tap_layers)
         self.document_norm = nn.LayerNorm(width)
@@ -98,29 +99,49 @@ class Head(nn.Module):
         self.rules = rules or {}
         self.rule_slots = nn.Parameter(torch.randn(len(self.rules), width) * 0.8)
         self.name_rule = nn.ModuleDict({name: nn.Linear(width, len(values)) for name, values in self.rules.items()})
+        if self.rules:  # what it makes of the rules goes straight to every slot of the LoRA, and each slot works out what that means for it
+            self.tell = nn.Linear(sum(len(values) for values in self.rules.values()), width)
+            nn.init.normal_(self.tell.weight, std=len(self.rules) ** -0.5)
+            self.settle = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
         self.blocks = nn.ModuleList(Block(width, heads) for _ in range(depth))
         self.norm = nn.LayerNorm(width)
+        # Documents have far more in common than not, and a LoRA made from all of it hardly differs between languages (5%, and 0.7% between
+        # twins). So the head keeps track of what it usually finds, and writes a language's own ranks from how far this document is from that.
+        self.register_buffer("usual", torch.zeros(layers * len(shapes) * (rank - self.shared), width))
+        self.register_buffer("spread", torch.ones(()))
         self.write_a = nn.ModuleDict({name: nn.Linear(width, size[0], bias=False) for name, size in shapes.items()})
         self.write_b = nn.ModuleDict({name: nn.Linear(width, size[1], bias=False) for name, size in shapes.items()})
+        self.write_own = nn.ModuleDict({name: nn.Linear(width, size[1], bias=False) for name, size in shapes.items()})
         self.gain_a = nn.ParameterDict({name: nn.Parameter(torch.ones(layers, 1, size[0])) for name, size in shapes.items()})
         self.gain_b = nn.ParameterDict({name: nn.Parameter(torch.ones(layers, 1, size[1])) for name, size in shapes.items()})
         for name in shapes:
             nn.init.normal_(self.write_a[name].weight)
             nn.init.zeros_(self.write_b[name].weight)  # an empty LoRA to begin with
+            nn.init.zeros_(self.write_own[name].weight)
         # Every number in a LoRA is a sum over `width` weights that Adam moves together, so without these factors one step would change
         # the LoRA hundreds of times more than a step of ordinary LoRA training, and wreck the model within three.
         self.scale_a = {name: (width * size[0]) ** -0.5 for name, size in shapes.items()}
         self.scale_b = REACH / width
 
+    def places(self) -> torch.Tensor:
+        """What tells the LoRA's slots apart: [layers, matrices, rank, width]."""
+        return self.layer_slots + self.matrix_slots + self.rank_slots
+
     def think(self, states: list[torch.Tensor], only_rules: bool = False) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Read a document, given its hidden states [tokens, hidden] at each tap. Returns the finished slots of the LoRA and of the rules."""
         document = self.document_norm(sum(tap(even_out(state)) for tap, state in zip(self.taps, states)))
-        slots = self.rule_slots if only_rules else torch.cat([(self.layer_slots + self.matrix_slots + self.rank_slots).flatten(0, 2), self.rule_slots])
+        slots = self.rule_slots if only_rules else torch.cat([self.places()[:, :, self.shared:].flatten(0, 2), self.rule_slots])
         for block in self.blocks:
             slots = block(slots, document)
-        slots = self.norm(slots)
         cut = len(slots) - len(self.rules)
-        return slots[:cut], slots[cut:]
+        slots, rule_slots = slots[:cut], self.norm(slots[cut:])
+        if only_rules:
+            return None, rule_slots
+        if self.rules:
+            named = [layer(slot).float().softmax(-1) for slot, layer in zip(rule_slots, self.name_rule.values())]
+            slots = slots + self.tell(torch.cat(named).detach())
+            slots = slots + self.settle(slots)
+        return self.norm(slots), rule_slots
 
     def rule_error(self, slots: torch.Tensor, typology: dict) -> tuple[torch.Tensor, dict[str, bool]]:
         """How badly the rule slots name a language's rules (mean cross-entropy), and which they name right."""
@@ -137,14 +158,28 @@ class Head(nn.Module):
 
     def lora(self, slots: torch.Tensor) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
         """(A, B) per (layer, matrix), of shape [rank, inputs] and [rank, outputs]; the LoRA adds (x @ A.T) @ B."""
-        slots = slots.view(self.layers, len(self.names), self.rank, -1)
+        places = self.places()
+        unusual = ((slots.float() - self.usual) / self.spread).view(self.layers, len(self.names), self.rank - self.shared, -1)
+        slots = torch.cat([places[:, :, :self.shared], places[:, :, self.shared:] + unusual], dim=2)
         out = {}
         for i, name in enumerate(self.names):
             a = self.write_a[name](slots[:, i]) * self.gain_a[name] * self.scale_a[name]
-            b = self.write_b[name](slots[:, i]) * self.gain_b[name] * self.scale_b
+            b = torch.cat([self.write_b[name](places[:, i, :self.shared]), self.write_own[name](unusual[:, i])], dim=1) * self.gain_b[name] * self.scale_b
             for layer in range(self.layers):
                 out[(layer, name)] = (a[layer], b[layer])
         return out
+
+    @torch.no_grad()
+    def remember(self, slots: torch.Tensor, weight: float = 0.02) -> None:
+        """Update what is usual with one more document's slots, or set it from a stack of them [documents, slots, width]."""
+        slots = slots.float()
+        if slots.dim() == 3:
+            self.usual.copy_(slots.mean(0))
+            self.spread.copy_((slots - self.usual).pow(2).mean().sqrt() + 1e-6)
+        else:
+            squared = (slots - self.usual).pow(2).mean()
+            self.spread.copy_((self.spread ** 2 * (1 - weight) + squared * weight).sqrt())
+            self.usual.lerp_(slots, weight)
 
 
 class Patch:

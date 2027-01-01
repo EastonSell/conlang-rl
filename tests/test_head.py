@@ -35,7 +35,7 @@ def lessons(split="train", twins=0.5, **change):
 def random_lora(model):
     """What a trained head might write: nothing empty."""
     head = model.new_head(width=64, depth=1)
-    for layer in head.write_b.values():
+    for layer in [*head.write_b.values(), *head.write_own.values()]:
         torch.nn.init.normal_(layer.weight, std=0.02)
     with torch.no_grad():
         return model.write(head, "a document")
@@ -92,11 +92,15 @@ def test_two_passes_give_the_same_gradient_as_one(tiny):
     model = AdaptedModel(tiny, "cpu", torch.float32)
     torch.manual_seed(1)
     head = model.new_head(width=64, depth=1, rules=run.RULES)
-    for layer in head.write_b.values():
+    for layer in [*head.write_b.values(), *head.write_own.values()]:
         torch.nn.init.normal_(layer.weight, std=0.02)
     lesson = next(found[0] for found in (lessons()[i] for i in range(50)) if found)
     tasks = run.encode(model, lesson)
+    usual, spread = head.usual.clone(), head.spread.clone()
     run.learn_from(model, head, lesson, tasks, 1.0, 300, rules=0.5)
+    assert not torch.equal(usual, head.usual)  # it takes note of every document
+    head.usual.copy_(usual)
+    head.spread.copy_(spread)
     split = {name: p.grad.clone() for name, p in head.named_parameters()}
     head.zero_grad()
     slots, rule_slots = model.think(head, lesson["document"])
@@ -133,7 +137,7 @@ def test_only_the_answer_is_trained_on(tiny):
         if kind == "text":  # the tokenizer may compose accents, which the grader treats as the same
             assert run.gen.normalize(answer[:-len("<|im_end|>")]) == run.gen.normalize(task["text"])
         assert lesson["document"] not in model.tok.decode(ids)
-        if kind in run.TRANSLATION:
+        if kind not in ("text", "english"):
             assert run.gen.check({"answers": task["answers"], "direction": kind, "spaces": lesson["spaces"]}, answer)
 
 
@@ -168,6 +172,18 @@ def test_a_run_learns_resumes_and_writes_loras(tiny, tmp_path, capsys):
     assert (tmp_path / "lora" / "adapter_model.safetensors").exists()
     head, settings = load_head(out / "checkpoints" / "step_32", "cpu")
     assert settings["step"] == 32 and settings["model"] == tiny
+
+
+def test_half_the_ranks_are_shared_and_the_rest_depend_on_the_document(tiny):
+    model = AdaptedModel(tiny, "cpu", torch.float32)
+    head = model.new_head(width=64, depth=1, rules=run.RULES)
+    for layer in [*head.write_b.values(), *head.write_own.values()]:
+        torch.nn.init.normal_(layer.weight, std=0.02)
+    documents = [lesson["document"] for i in range(6) for lesson in lessons()[i]][:4]
+    with torch.no_grad():
+        head.remember(torch.stack([model.think(head, d)[0] for d in documents]))
+        one, two = (model.write(head, d)[(0, "q_proj")][1] for d in documents[:2])
+    assert torch.equal(one[:4], two[:4]) and (one[4:] - two[4:]).norm() > 0.5 * one[4:].norm()
 
 
 def test_it_learns_to_read_first(tiny, tmp_path, capsys):

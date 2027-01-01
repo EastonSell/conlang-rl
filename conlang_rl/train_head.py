@@ -96,9 +96,7 @@ def script_choices(text: str) -> list[str | None]:
 
 
 def lesson_options(args) -> dict:
-    rest = (1 - args.english) / 0.8
-    mix = {"to_language": 0.25 * rest, "to_english": 0.25 * rest, "text": 0.2 * rest, "to_ipa": 0.1 * rest, "english": args.english}
-    return {"tasks": args.tasks, "size": args.size, "mix": mix, "world_kind": args.world}
+    return {"tasks": args.tasks, "size": args.size, "mix": gen.lesson_mix(args.english), "world_kind": args.world}
 
 
 class Lessons:
@@ -142,7 +140,8 @@ def completion(task: dict) -> tuple[str, str]:
     """A task as (what the model is asked, what it should write)."""
     if task["task"] == "text":
         return task["prompt"], task["text"]
-    answer = {"to_language": task.get("text"), "to_english": task.get("english"), "to_ipa": task.get("ipa")}.get(task["task"]) or task["answers"][0]
+    kind = task["task"].removesuffix("_words_given")
+    answer = {"to_language": task.get("text"), "to_english": task.get("english"), "to_ipa": task.get("ipa")}.get(kind) or task["answers"][0]
     return task["prompt"], f"<answer>{answer}</answer>"
 
 
@@ -222,7 +221,21 @@ def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int
         outputs.append(error * rules * share)
         gradients.append(None)
     torch.autograd.backward(outputs, gradients)
+    head.remember(slots)
     return losses
+
+
+def find_usual(args, model, head, options: dict, scripts: list, documents: int = 48) -> None:
+    """What the head makes of documents in general, before it writes its first LoRA."""
+    import torch
+
+    slots = []
+    with torch.no_grad():
+        for found in draws_of(Lessons(READ_SEED - 10**8, {**options, "tasks": 1}, scripts, 0.0, "train"), 0, 0):
+            slots += [model.think(head, lesson["document"])[0].float() for lesson in found]
+            if len(slots) >= documents:
+                break
+    head.remember(torch.stack(slots))
 
 
 def rules_named(model, head, lessons: list[dict]) -> float:
@@ -263,6 +276,9 @@ def learn_to_read(args, model, head, optimizer, options: dict, scripts: list, un
                 print(f"learning to read: {seen} languages | {mean(right):.1%} of rules named right, {known:.1%} in the scoring languages | {(time.time() - began) / 60:.1f} min", flush=True)
                 errors, right = [], []
         if step >= last:
+            if known < 0.9:
+                print(f"The head cannot read well yet: {known:.0%} of rules, and guessing gets about half. LoRAs it writes now will mix up rules. "
+                      f"Consider deleting {args.out / 'reader.pt'} and starting again with a larger --read-first.", flush=True)
             return
 
 
@@ -288,6 +304,12 @@ def task_length(task) -> int:
 # scoring
 
 TRANSLATION = ("to_language", "to_english", "to_ipa")
+GROUPS = ("language", "words", "grammar", "english")
+
+
+def group_of(kind: str) -> str:
+    """What a task needs: the whole language, only its words, only its grammar, or only English."""
+    return {"english": "english", "words": "words"}.get(kind) or ("grammar" if kind.endswith("_words_given") else "language")
 
 
 def scoring_languages(args, options: dict, scripts: list) -> tuple[list[dict], list[tuple[dict, dict]]]:
@@ -305,10 +327,10 @@ def scoring_languages(args, options: dict, scripts: list) -> tuple[list[dict], l
     return singles, pairs
 
 
-def differing(first: dict, second: dict) -> list[dict]:
-    """The first twin's tasks into the language whose answer the one different rule changes."""
-    other = {t["english"]: t["answers"] for t in second["tasks"] if t["task"] == "to_language"}
-    return [t for t in first["tasks"] if t["task"] == "to_language" and t["english"] in other and not set(t["answers"]) & set(other[t["english"]])]
+def differing(first: dict, second: dict, kind: str = "to_language") -> list[dict]:
+    """The first twin's tasks of a kind whose answer the one different rule changes."""
+    other = {t["english"]: t["answers"] for t in second["tasks"] if t["task"] == kind}
+    return [t for t in first["tasks"] if t["task"] == kind and t["english"] in other and not set(t["answers"]) & set(other[t["english"]])]
 
 
 def mean(values) -> float | None:
@@ -323,7 +345,7 @@ def grade(model, lesson: dict, tasks: list[dict]) -> list[bool]:
 
 
 class Tally:
-    """Errors and right answers by (which LoRA, language or english)."""
+    """Errors and right answers by (which LoRA, what the task needs)."""
 
     def __init__(self, model, budget: int):
         self.model, self.budget = model, 4 * budget  # nothing is kept for a backward pass here, so more fits
@@ -333,13 +355,13 @@ class Tally:
         self.model.adapter = adapter
         for part in passes(encoded, self.budget):
             for (_, _, kind), error in zip(part, task_losses(self.model, part).tolist()):
-                self.errors[f"{name}/{'english' if kind == 'english' else 'language'}"].append(error)
+                self.errors[f"{name}/{group_of(kind)}"].append(error)
         self.model.adapter = None
 
     def ask(self, name: str, adapter, lesson: dict) -> None:
         self.model.adapter = adapter
-        for group, kinds in (("language", TRANSLATION), ("english", ("english",))):
-            tasks = [t for t in lesson["tasks"] if t["task"] in kinds]
+        for group in GROUPS:
+            tasks = [t for t in lesson["tasks"] if t["task"] != "text" and group_of(t["task"]) == group]
             if tasks:
                 self.right[f"{name}/{group}"] += grade(self.model, lesson, tasks)
         self.model.adapter = None
@@ -377,7 +399,7 @@ def score(model, head, singles: list[dict], pairs: list[tuple[dict, dict]], budg
         for n, (first, second) in enumerate(pairs):
             one, two = adapters[len(singles) + 2 * n], adapters[len(singles) + 2 * n + 1]
             for lesson, other, own, twin in ((first, second, one, two), (second, first, two, one)):
-                encoded = encode(model, {**lesson, "tasks": differing(lesson, other)})
+                encoded = encode(model, {**lesson, "tasks": differing(lesson, other) + differing(lesson, other, "to_language_words_given")})
                 tally.measure("own rule", own, encoded)
                 tally.measure("twin's rule", twin, encoded)
     head.train()
@@ -503,8 +525,9 @@ def main(argv=None) -> None:
         record(step=step, score=result)
         loss, correct = result["loss"], result["correct"]
         print(f"== step {step}, new languages: {correct['right/language']:.1%} right, {correct['none/language']:.1%} without the LoRA | "
+              f"only words needed {correct.get('right/words') or 0:.1%}, only grammar {correct.get('right/grammar') or 0:.1%} ({correct.get('none/grammar') or 0:.1%} without) | "
               f"loss right {loss['right/language']:.3f}, none {loss['none/language']:.3f}, wrong document {loss['wrong/language']:.3f} | "
-              f"where one rule differs: own {loss['own rule/language']:.3f}, twin {loss["twin's rule/language"]:.3f} | "
+              f"where one rule differs: own {loss.get('own rule/grammar', loss['own rule/language']):.3f}, twin {loss.get("twin's rule/grammar", loss["twin's rule/language"]):.3f} | "
               f"English {correct.get('right/english') or 0:.1%} with, {correct.get('none/english') or 0:.1%} without"
               + (f" | rules named {result['rules']:.1%}" if head.rules else ""), flush=True)
 
@@ -516,6 +539,8 @@ def main(argv=None) -> None:
             learn_to_read(args, model, head, optimizer, options, scripts, everyone, record)
             torch.save(head.state_dict(), reader)
         optimizer = torch.optim.AdamW(head.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)  # a new task: forget the old momentum
+    if not resume:
+        find_usual(args, model, head, options, scripts)
     start = score_start(model, everyone, args.tokens_per_pass)
     if not step:
         report()
