@@ -75,6 +75,49 @@ def test_twins_differ_only_where_they_should():
     assert found > 80
 
 
+# commands and joined sentences
+
+def test_english_commands_and_joined_sentences():
+    king, cup, I = gen.Phrase('king', det='the'), gen.Phrase('cup', det='the'), gen.Phrase('I', det='')
+    washed = gen.Clause(king, 'wash', cup, 'past', question=True)
+    assert gen.english(gen.as_command(washed)) == 'Wash the cup.'
+    assert gen.english(gen.as_command(gen.Clause(king, 'wash', cup, negated=True, oblique=('from', king)))) == 'Do not wash the cup from the king.'
+    assert gen.english(gen.joined(washed, 'because', gen.Clause(I, 'sleep', None, 'future'))) == 'The king washed the cup because I will sleep.'
+    assert gen.english(gen.joined(washed, 'when', gen.Clause(I, 'sleep', None, 'future'))) == 'The king washed the cup when I slept.'  # one tense
+
+
+def test_joined_sentences_are_two_sentences_and_a_word():
+    seen = set()
+    for language in languages():
+        rng = random.Random(language.seed)
+        first, second = gen.random_simple_clause(rng, language), gen.random_simple_clause(rng, language)
+        for link in gen.JOINING + gen.SUBORDINATING:
+            both = gen.joined(first, link, second)
+            order = gen.shown_order(rng, language, both)
+            orders = order.split('/') if order else (None, None)
+            one = gen.realize(language, gen.replace(both, then=None), orders[0])[0]
+            two = gen.realize(language, both.then[1], orders[1])[0]
+            word = [gen.Word(None, None, link, language.markers[link].form)]
+            if link in gen.SUBORDINATING:
+                two = word + two if language.subordinator == 'before' else two + word
+                parts = two + one if language.subordinate_first else one + two
+                seen.add((language.subordinator, language.subordinate_first))
+            else:
+                parts = one + word + two
+            assert gen.speak(language, gen.realize(language, both, order)[0]) == gen.speak(language, parts)
+    assert len(seen) == 4
+
+
+def test_commands_leave_out_you_and_say_so():
+    for language in languages():
+        clause = gen.as_command(gen.random_simple_clause(random.Random(language.seed), language))
+        if clause.tense != 'command':
+            continue
+        labels = [m[0] for w in gen.realize(language, clause)[0] for m in w.morphs]
+        assert 'you' not in labels and not any(label.startswith('subject:') or label == 'object:you' for label in labels)
+        assert ('command' in labels) == (language.command != 'none')
+
+
 # puzzles
 
 def test_every_sign_and_word_is_in_the_prompt():
