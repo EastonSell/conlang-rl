@@ -1711,11 +1711,38 @@ def translation_task(language, clause, order, used):
             'prompt': f'Translate into {language.name}: {english(clause)}\n\n{CLOSED_BOOK}', 'answers': sorted({sentence(language, clause, o, used) for o in orders(language, clause)})}
 
 
+def lesson_mix(english=0.2):
+    """How often each kind of task comes up. Some need the words and the grammar, some only the one or the other."""
+    shares = {'to_language': 3, 'to_english': 3, 'text': 2, 'to_ipa': 1, 'words': 3, 'to_language_words_given': 2, 'to_english_words_given': 2}
+    return {**{kind: share * (1 - english) / sum(shares.values()) for kind, share in shares.items()}, 'english': english}
+
+
+def word_list(language, words, used):
+    """The glossary lines for the words of one sentence."""
+    lemmas = dict.fromkeys(w.lemma for w in words if w.lemma)
+    lemmas.update(dict.fromkeys(m[0] for w in words for m in w.morphs if m[2] == 'root' and m[0] in language.roots))  # a noun inside a verb
+    return glossary(language, list(lemmas), used).replace('Glossary', 'Words', 1)
+
+
+def with_words(language, task, words, used):
+    """The same task with its words given, so that only the grammar has to be known."""
+    return {**task, 'task': f"{task['task']}_words_given", 'prompt': task['prompt'].replace(CLOSED_BOOK, f'{word_list(language, words, used)}\n\n{CLOSED_BOOK}')}
+
+
+def recall_task(rng, language, used, count=8):
+    """Some of the glossary, asked for without the document: only the words have to be known."""
+    lemmas = rng.sample(glossary_lemmas(language), count)
+    names = [english_number(int(lemma[1:])) if lemma.startswith('#') else lemma for lemma in lemmas]
+    forms = [dictionary_form(language, lemma, None, used).split(' ', 1)[-1] for lemma in lemmas]
+    return {'task': 'words', 'english': ', '.join(names), 'text': ', '.join(forms), 'answers': [', '.join(forms)],
+            'prompt': f"Give the {language.name} words for: {', '.join(names)}\n\n{CLOSED_BOOK}"}
+
+
 def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixed', language=None, change=None, must=()):
     """One language: the document an adapter-writing network reads, and tasks that do not repeat it. None if the seed fails. `must` holds
     (clause, order) pairs that become translations into the language, in place of as many random tasks."""
     from .plain_english import english_task
-    mix = mix or {'to_language': 0.25, 'to_english': 0.25, 'text': 0.2, 'to_ipa': 0.1, 'english': 0.2}
+    mix = mix or lesson_mix()
     try:
         found = random_language(seed, world_kind, script, size, language, change)
     except Exhausted:
@@ -1741,6 +1768,10 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
         if kind == 'english':
             items.append({'task': 'english', **english_task(rng)})
             continue
+        if kind == 'words':
+            items.append(recall_task(rng, found, used))
+            continue
+        given, kind = kind.endswith('_words_given'), kind.removesuffix('_words_given')
         if kind == 'text':
             lines = []
             for _ in range(4):
@@ -1757,15 +1788,18 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
         else:
             continue
         if kind == 'to_language':
-            items.append(translation_task(found, clause, order, used))
+            task = translation_task(found, clause, order, used)
+            items.append(with_words(found, task, words, used) if given else task)
             continue
         item = {'task': kind, 'english': english(clause), 'text': text, 'ipa': speak(found, words), 'gloss': gloss(words)}
         if kind == 'to_english':
             item.update(prompt=f'Translate from {found.name} into English: {text}\n\n{CLOSED_BOOK}', answers=[english(clause)])
         else:
             item.update(prompt=f'Write this {found.name} sentence in IPA: {text}\n\n{CLOSED_BOOK}', answers=[speak(found, words)])
-        items.append(item)
-    items += [translation_task(found, clause, order, used) for clause, order in must]
+        items.append(with_words(found, item, words, used) if given else item)
+    for i, (clause, order) in enumerate(must):  # every other one with its words, if the mix has such tasks at all
+        task = translation_task(found, clause, order, used)
+        items.append(with_words(found, task, realize(found, clause, order)[0], used) if i % 2 and 'to_language_words_given' in mix else task)
     words_shown = glossary(found, glossary_lemmas(found), used)
     document = '\n'.join([*sketch(found), *(f'- Writing: {w}' for w in writing_lines(found, used)), '', words_shown, '', 'Examples:', *shown])
     reasons = held_out(found)
@@ -1902,8 +1936,7 @@ def main():
                           'from_real_languages': sum(k[3] for k in kept), 'seconds': round(time.time() - started, 1)}, indent=2))
     elif args.command == 'lessons':
         started, done, seed, counts = time.time(), 0, args.start, Counter()
-        rest = (1 - args.english) / 0.8
-        mix = {'to_language': 0.25 * rest, 'to_english': 0.25 * rest, 'text': 0.2 * rest, 'to_ipa': 0.1 * rest, 'english': args.english}
+        mix = lesson_mix(args.english)
         options = dict(tasks=args.tasks, size=args.size, mix=mix, script=args.script, world_kind=args.world)
         with open(args.out, 'w', encoding='utf-8') as f:
             while done < args.count:
