@@ -140,6 +140,7 @@ class Word:
         self.morphs = [[label, list(segments), 'root' if lemma else 'affix']]  # a grammar word such as "the" has no root
         self.changed = False  # the root's own sounds were altered
         self.plural = False
+        self.written = None  # its spelling, where the same finished word is compared many times
 
     def segments(self):
         return [segment for _, sounds, _ in self.morphs for segment in sounds]
@@ -294,13 +295,15 @@ class Orthography:
             if self.system.get('word_sign'):
                 parts.append(self.system['word_sign'])
         else:
-            parts.append(self.sounds(core, used))
+            # a consonant without a vowel looks for one before it in the word, then after it, across the parts
+            near = self.last_vowel(before) or (None if self.last_vowel(core) else next((s for s, _ in after if s in self.vowels), None))
+            parts.append(self.sounds(core, used, echo=near))
             kind = class_of(word.lemma, word.category) if word.lemma else None
             if kind in classes:
                 used.setdefault('classes', {})[classes[kind]] = kind
                 parts.insert(len(parts) - 1 if self.system['place'] == 'before' else len(parts), classes[kind])
         if after:
-            parts.append(self.sounds(after, used, echo=self.last_vowel(core)))
+            parts.append(self.sounds(after, used, echo=self.last_vowel(before + core)))
         if word.plural and 'plural' in self.system:
             used.setdefault('classes', {})[self.system['plural']] = 'plural'
             parts.append(self.system['plural'])
@@ -314,7 +317,7 @@ class Orthography:
         return self.logograms.get(word.lemma)
 
     def last_vowel(self, segments):
-        return next((s for s, _ in reversed(segments) if s in self.vowels), self.vowels[0])
+        return next((s for s, _ in reversed(segments) if s in self.vowels), None)
 
     def spell_morphemes(self, word, used):
         out = []
@@ -484,7 +487,7 @@ class Orthography:
                 i += 1
             else:
                 vowel = previous or next((s for s, _ in segments[i + 1:] if s in self.vowels), self.vowels[0])
-                sign += self.signs[vowel]
+                sign += self.note(used, 'letters', self.signs[vowel], vowel)
             self.note(used, 'maya', sign, '')
             out.append(sign)
             i += 1
@@ -533,7 +536,8 @@ class Orthography:
     def key_abugida(self, listed, used):
         lines = [f"Consonant letters, each read with the vowel {self.inherent} unless something else is written: {listed.get('letters', '')}."]
         if 'vowels' in listed:
-            lines.append('Signs that replace that vowel: ' + ', '.join(f'◌{s} {v}' for s, v in used['vowels'].items()) + '.')
+            lines.append('Signs that replace that vowel: ' + ', '.join(f"{self.place_vowel('◌', s)} {v}" for s, v in used['vowels'].items()) + '.'
+                         + (' ◌ is the consonant; some signs go before it.' if any(s[0] in self.system.get('left', []) for s in used['vowels']) else ''))
         if 'killer' in listed:
             lines.append(f"A consonant with no vowel after it takes ◌{self.system['killer']}.")
         if 'standing' in listed:
@@ -584,7 +588,8 @@ class Orthography:
         if 'words' in used or self.logograms:
             lines.append('A word with a word sign in the glossary uses it whenever its own sounds are unchanged; beginnings and endings are spelled by sound around it'
                          + (f", and the sign is followed by {self.system['word_sign']}." if self.system.get('word_sign') else '.'))
-        classes = {sign: kind for sign, kind in used.get('classes', {}).items() if kind != 'plural'}
+        # one sign may stand for two kinds, as the cuneiform sign for trees and for things made of wood
+        classes = {sign: ' or '.join(k for k, s in self.system['classes'].items() if s == sign) for sign, kind in used.get('classes', {}).items() if kind != 'plural'}
         if classes:
             lines.append(f"A word spelled by sound has a silent sign for its kind of meaning right {self.system['place']} its root: "
                          + ', '.join(f'{s} {k}' for s, k in classes.items()) + '.')
