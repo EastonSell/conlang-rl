@@ -1551,6 +1551,11 @@ def flips(language):
     return out
 
 
+def can_say(language, clause):
+    """Whether a clause drawn for one twin has a form in the other: a change of word order can cost a language its relative clauses."""
+    return language.relatives or is_pronoun(clause.subject) or not clause.subject.relative
+
+
 def build_twins(seed, mode='grammar', script=None, world_kind='mixed'):
     """Two puzzles with the same English sentence in two languages that differ in a single rule, or None."""
     try:
@@ -1563,7 +1568,7 @@ def build_twins(seed, mode='grammar', script=None, world_kind='mixed'):
         second_language = random_language(seed, world_kind, script, change=change)
         for _ in range(60):
             target, order = random_clause(rng, first), shown_order(rng, first)
-            if english(target) and sentence(first, target, order) != sentence(second_language, target, order):
+            if can_say(second_language, target) and sentence(first, target, order) != sentence(second_language, target, order):
                 pair = [puzzle_from(l, mode, 'to_language', target, order, pick(seed, 'twin examples')) for l in (first, second_language)]
                 if None in pair:
                     return None
@@ -1577,8 +1582,16 @@ def build_twins(seed, mode='grammar', script=None, world_kind='mixed'):
 
 # lessons: a document about a language, and closed-book tasks in it
 
-def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixed', language=None, change=None):
-    """One language: the document an adapter-writing network reads, and tasks that do not repeat it. None if the seed fails."""
+def translation_task(language, clause, order, used):
+    """A closed-book task into the language. `used` collects the signs its answers need, for the key."""
+    words = realize(language, clause, order)[0]
+    return {'task': 'to_language', 'english': english(clause), 'text': write(language, words, used, clause.question), 'ipa': speak(language, words), 'gloss': gloss(words),
+            'prompt': f'Translate into {language.name}: {english(clause)}\n\n{CLOSED_BOOK}', 'answers': sorted({sentence(language, clause, o, used) for o in orders(language, clause)})}
+
+
+def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixed', language=None, change=None, must=()):
+    """One language: the document an adapter-writing network reads, and tasks that do not repeat it. None if the seed fails. `must` holds
+    (clause, order) pairs that become translations into the language, in place of as many random tasks."""
     from .plain_english import english_task
     mix = mix or {'to_language': 0.25, 'to_english': 0.25, 'text': 0.2, 'to_ipa': 0.1, 'english': 0.2}
     try:
@@ -1586,7 +1599,7 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
     except Exhausted:
         return None
     rng = pick(seed, 'lesson')
-    used, seen = {}, set()
+    used, seen = {}, {english(clause) for clause, _ in must}
 
     def new_clause():
         while True:
@@ -1601,7 +1614,7 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
         words = realize(found, clause, order)[0]
         shown.append(f"{i + 1}. {write(found, words, used, clause.question)}{'' if latin else f' ({speak(found, words)})'} = {english(clause)}")
     items = []
-    kinds = rng.choices(list(mix), list(mix.values()), k=tasks)
+    kinds = rng.choices(list(mix), list(mix.values()), k=max(0, tasks - len(must)))
     for kind in kinds:
         if kind == 'english':
             items.append({'task': 'english', **english_task(rng)})
@@ -1621,14 +1634,16 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
                 break
         else:
             continue
-        item = {'task': kind, 'english': english(clause), 'text': text, 'ipa': speak(found, words), 'gloss': gloss(words)}
         if kind == 'to_language':
-            item.update(prompt=f'Translate into {found.name}: {english(clause)}\n\n{CLOSED_BOOK}', answers=sorted({sentence(found, clause, o, used) for o in orders(found, clause)}))
-        elif kind == 'to_english':
+            items.append(translation_task(found, clause, order, used))
+            continue
+        item = {'task': kind, 'english': english(clause), 'text': text, 'ipa': speak(found, words), 'gloss': gloss(words)}
+        if kind == 'to_english':
             item.update(prompt=f'Translate from {found.name} into English: {text}\n\n{CLOSED_BOOK}', answers=[english(clause)])
         else:
             item.update(prompt=f'Write this {found.name} sentence in IPA: {text}\n\n{CLOSED_BOOK}', answers=[speak(found, words)])
         items.append(item)
+    items += [translation_task(found, clause, order, used) for clause, order in must]
     words_shown = glossary(found, glossary_lemmas(found), used)
     document = '\n'.join([*sketch(found), *(f'- Writing: {w}' for w in writing_lines(found, used)), '', words_shown, '', 'Examples:', *shown])
     reasons = held_out(found)
@@ -1636,20 +1651,44 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
             'spaces': found.writing.divider != '', 'split': 'test' if reasons else 'train', 'held_out': reasons, 'typology': typology(found), 'document': document, 'tasks': items}
 
 
-def build_twin_lessons(seed, **options):
-    """Two lessons on languages that differ in one rule. An adapter that ignores the document cannot do both."""
+def contrasts(first, second, rng, count):
+    """(clause, order) pairs whose translation the one different rule changes: the same English, with a different right answer in each
+    language. None if the rule hardly ever shows."""
+    found, seen = [], set()
+    for _ in range(40 * count):
+        clause, order = random_clause(rng, first), shown_order(rng, first)
+        if english(clause) in seen or not can_say(second, clause):
+            continue
+        answers = [{sentence(language, clause, o) for o in orders(language, clause)} for language in (first, second)]
+        if not answers[0] & answers[1]:
+            seen.add(english(clause))
+            found.append((clause, order))
+            if len(found) == count:
+                return found
+    return None
+
+
+def build_twin_lessons(seed, contrast=0.3, **options):
+    """Two lessons on languages that differ in one rule. `contrast` is the share of tasks that are the same English sentence with a
+    different right answer in each, so one adapter cannot do both, and neither can a network that skips the rule when it reads."""
+    size, world_kind, script = options.get('size', 4), options.get('world_kind', 'mixed'), options.get('script')
     try:
-        first = random_language(seed, options.get('world_kind', 'mixed'), options.get('script'), options.get('size', 4))
+        first = random_language(seed, world_kind, script, size)
+        changes = flips(first)
+        if not changes:
+            return None
+        change = pick(seed, 'twins').choice(changes)
+        second = random_language(seed, world_kind, script, size, change=change)
     except Exhausted:
         return None
-    changes = flips(first)
-    if not changes:
+    must = contrasts(first, second, pick(seed, 'contrasts'), max(1, round(contrast * options.get('tasks', 24))))
+    if must is None:
         return None
-    change = pick(seed, 'twins').choice(changes)
-    pair = [build_lesson(seed, **options), build_lesson(seed, change=change, **options)]
+    pair = [build_lesson(seed, must=must, **options), build_lesson(seed, change=change, must=must, **options)]
     if None in pair:
         return None
     for lesson in pair:
+        lesson['contrasts'] = len(must)
         lesson['twin_rule'] = {name: lesson['typology'][name] for name in change}
     return pair
 

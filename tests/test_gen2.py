@@ -171,6 +171,29 @@ def test_lessons():
                 assert 'Grammar of' not in task['prompt']  # closed book
 
 
+def test_twin_lessons_test_the_rule_that_differs():
+    made = 0
+    for seed in range(28_000_000, 28_000_060):
+        pair = gen.build_twin_lessons(seed, tasks=12, size=1)
+        if not pair:
+            continue
+        made += 1
+        answers = [{t['english']: set(t['answers']) for t in lesson['tasks'] if t['task'] == 'to_language'} for lesson in pair]
+        opposed = [e for e in answers[0] if e in answers[1] and not answers[0][e] & answers[1][e]]
+        assert len(opposed) >= 4 and len(pair[0]['tasks']) == len(pair[1]['tasks']) <= 12
+        for lesson in pair:  # every sign an answer needs is in its document
+            if lesson['script'] not in ('latin', 'hangul'):
+                known = set(unicodedata.normalize('NFD', lesson['document']))
+                for task in lesson['tasks'][-lesson['contrasts']:]:
+                    assert not set(unicodedata.normalize('NFD', task['text'].rstrip('?'))) - known, (seed, lesson['script'], task['english'])
+    assert made > 35
+
+
+def test_twins_never_crash():
+    for seed in range(29_000_000, 29_000_600):
+        gen.build_twins(seed)
+
+
 def test_plain_english_answers():
     rng = random.Random(0)
     for _ in range(500):
