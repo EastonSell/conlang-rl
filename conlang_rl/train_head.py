@@ -35,7 +35,8 @@ TRAIN_SEED, SCORE_SEED, READ_SEED = 5 * 10**9, 4 * 10**9, 6 * 10**9  # away from
 # The grammar settings a document always states, and the values each can have. The head has to name them.
 RULES = {name: sorted(set(gen.KNOBS[name]), key=str) for name in (
     "order", "adjective", "numeral", "demonstrative", "possessor", "oblique", "case", "plural", "definite", "past", "future", "negation", "possession", "own", "question",
-    "copula", "subject_index", "object_index", "ongoing", "classifiers", "evidential", "dual", "few", "concord", "class_prefix", "gender")}
+    "copula", "subject_index", "object_index", "ongoing", "classifiers", "evidential", "dual", "few", "concord", "class_prefix", "gender",
+    "command", "subordinator", "subordinate_first")}
 
 
 READ_FIRST = 8000

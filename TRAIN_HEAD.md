@@ -9,7 +9,7 @@ An answer gives an error at every token. R6's own weights never change; only the
 It trains in two stages:
 
 1. **Learning to read.** For 8,000 languages (`--read-first`) the head only names each grammar's rules: word order, where adjectives go, how plural is
-   marked, 26 in all. The generator knows the right values. R6 does no tasks, so a language costs one look at its document.
+   marked, 29 in all. The generator knows the right values. R6 does no tasks, so a language costs one look at its document.
 2. **Learning to write LoRAs.** R6 wears each LoRA and does the language's tasks, and the error trains the head. Naming the rules stays on as a small
    part of the error (`--rules`).
 
@@ -68,7 +68,7 @@ The folder is a normal peft LoRA for R6, so vLLM and peft load it.
 
 About 26 million weights by default. R6 reads the document up to layer 16 of 28, and the head looks at its hidden states there. One learned slot per layer,
 matrix and rank (28 x 3 x 8) reads them through four attention blocks, and becomes one row of the LoRA's A and B on `q_proj`, `v_proj` and `down_proj`.
-Another 26 slots have to name the grammar's rules, and the LoRA's slots can look at them. It begins by writing an empty LoRA. This is the approach of Sakana AI's
+Another 29 slots have to name the grammar's rules, and the LoRA's slots can look at them. It begins by writing an empty LoRA. This is the approach of Sakana AI's
 [Text-to-LoRA](https://arxiv.org/abs/2506.06105) and [Doc-to-LoRA](https://pub.sakana.ai/doc-to-lora/), pointed at whole languages.
 
 ## What testing showed
