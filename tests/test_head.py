@@ -24,7 +24,7 @@ def tiny(tmp_path_factory):
 
 def arguments(tiny, out, *more):
     return ["--model", tiny, "--out", str(out), "--device", "cpu", "--workers", "0", "--width", "64", "--depth", "2", "--languages-per-step", "2", "--tasks", "8",
-            "--score-languages", "4", "--warmup-steps", "5", "--lr", "1e-3", *more]
+            "--score-languages", "4", "--warmup-steps", "5", "--lr", "1e-3", "--read-first", "0", *more]
 
 
 def lessons(split="train", twins=0.5, **change):
@@ -72,20 +72,36 @@ def test_reading_a_document_ignores_the_lora_being_worn(tiny):
     assert all(torch.equal(a, b) for a, b in zip(before, after)) and model.adapter is not None
 
 
+def test_reading_stops_early_with_the_same_states(tiny):
+    model = AdaptedModel(tiny, "cpu", torch.float32)
+    ids = torch.tensor([model.tok("Grammar of Ana", add_special_tokens=False)["input_ids"]])
+    whole = model.model.model(ids, output_hidden_states=True).hidden_states
+    ran = []
+
+    def note(*_):
+        ran.append(3)
+
+    hook = model.model.model.layers[2].register_forward_hook(note)
+    states = model.read("Grammar of Ana", [2, 1])
+    hook.remove()
+    assert not ran and torch.equal(states[0], whole[2][0]) and torch.equal(states[1], whole[1][0])
+
+
 def test_two_passes_give_the_same_gradient_as_one(tiny):
     """learn_from splits the backward pass in two to save memory; the head must not be able to tell."""
     model = AdaptedModel(tiny, "cpu", torch.float32)
     torch.manual_seed(1)
-    head = model.new_head(width=64, depth=1)
+    head = model.new_head(width=64, depth=1, rules=run.RULES)
     for layer in head.write_b.values():
         torch.nn.init.normal_(layer.weight, std=0.02)
     lesson = next(found[0] for found in (lessons()[i] for i in range(50)) if found)
     tasks = run.encode(model, lesson)
-    run.learn_from(model, head, lesson, tasks, 1.0, 300)
+    run.learn_from(model, head, lesson, tasks, 1.0, 300, rules=0.5)
     split = {name: p.grad.clone() for name, p in head.named_parameters()}
     head.zero_grad()
-    model.adapter = model.write(head, lesson["document"])
-    run.task_losses(model, tasks).mean().backward()
+    slots, rule_slots = model.think(head, lesson["document"])
+    model.adapter = model.lora(head, slots)
+    (run.task_losses(model, tasks).mean() + 0.5 * head.rule_error(rule_slots, run.stated(lesson))[0]).backward()
     model.adapter = None
     for name, p in head.named_parameters():
         assert torch.allclose(split[name], p.grad, atol=1e-5, rtol=1e-3), name
@@ -152,6 +168,22 @@ def test_a_run_learns_resumes_and_writes_loras(tiny, tmp_path, capsys):
     assert (tmp_path / "lora" / "adapter_model.safetensors").exists()
     head, settings = load_head(out / "checkpoints" / "step_32", "cpu")
     assert settings["step"] == 32 and settings["model"] == tiny
+
+
+def test_it_learns_to_read_first(tiny, tmp_path, capsys):
+    out = tmp_path / "reads"
+    run.main(arguments(tiny, out, "--read-first", "200", "--steps", "1", "--score-every", "100"))
+    log = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
+    reading = [m for m in log if "reading" in m]
+    assert reading[-1]["reading"] == 200 and 0 < reading[-1]["rules_right_new"] < 1
+    assert "rules" in next(m for m in log if "score" in m)["score"] and "rules" in next(m for m in log if "by_task" in m)["by_task"]
+    assert (out / "reader.pt").exists()
+
+
+def test_every_rule_a_document_states_has_a_value_the_head_knows():
+    for i in range(40):
+        for lesson in lessons()[i]:
+            assert all(value in run.RULES[name] for name, value in run.stated(lesson).items())
 
 
 def test_the_baseline_puts_the_document_in_the_prompt(tiny, tmp_path, monkeypatch):

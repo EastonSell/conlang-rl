@@ -1,7 +1,8 @@
 """A network that reads a document about a language and writes a LoRA for it.
 
-The frozen model reads the document. The head looks at what the model made of it at a few depths, and fills in one vector for every
-(layer, matrix, rank) slot of the LoRA. It starts by writing an empty LoRA, so step 0 is exactly the model you started from.
+The frozen model reads the document. The head looks at what a middle layer made of it, and fills in one vector for every (layer, matrix,
+rank) slot of the LoRA. It starts by writing an empty LoRA, so step 0 is exactly the model you started from. Further slots have to name the
+language's grammar rules, which teaches the head to read.
 
 One network writes every layer's part: each slot starts from the sum of a layer, a matrix and a rank embedding, and a small set of
 per-layer gains adapts the result to that layer.
@@ -9,6 +10,7 @@ per-layer gains adapts the result to that layer.
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -58,6 +60,11 @@ class Attention(nn.Module):
         return self.out(mixed.transpose(1, 2).reshape(x.shape))
 
 
+def middle(layers: int) -> list[int]:
+    """The layer a grammar is easiest to read from: 16 of R6's 28 (TRAIN_HEAD.md has the comparison)."""
+    return [round(layers * 4 / 7)]
+
+
 class Block(nn.Module):
     """The slots read the document, then each other, then think."""
 
@@ -76,17 +83,21 @@ class Block(nn.Module):
 
 class Head(nn.Module):
     def __init__(self, hidden: int, layers: int, shapes: dict[str, tuple[int, int]], rank: int = 8, width: int = 512, depth: int = 4,
-                 heads: int = 8, taps: int = 4):
+                 heads: int = 8, taps: list[int] | None = None, rules: dict[str, list] | None = None):
         super().__init__()
         self.config = {"hidden": hidden, "layers": layers, "shapes": {k: list(v) for k, v in shapes.items()}, "rank": rank, "width": width,
-                       "depth": depth, "heads": heads, "taps": taps}
+                       "depth": depth, "heads": heads, "taps": taps or middle(layers), "rules": rules or {}}
         self.names, self.layers, self.rank = list(shapes), layers, rank
-        self.tap_layers = [round((i + 1) * layers / taps) for i in range(taps)]  # hidden states after these layers
-        self.taps = nn.ModuleList(nn.Linear(hidden, width) for _ in range(taps))
+        self.tap_layers = self.config["taps"]  # it reads the model's hidden states after these layers
+        self.taps = nn.ModuleList(nn.Linear(hidden, width) for _ in self.tap_layers)
         self.document_norm = nn.LayerNorm(width)
         self.layer_slots = nn.Parameter(torch.randn(layers, 1, 1, width) * 0.5)
         self.matrix_slots = nn.Parameter(torch.randn(1, len(shapes), 1, width) * 0.5)
         self.rank_slots = nn.Parameter(torch.randn(1, 1, rank, width) * 0.5)
+        # One more slot per grammar rule. It has to name the language's value for that rule, and the LoRA's slots can ask it.
+        self.rules = rules or {}
+        self.rule_slots = nn.Parameter(torch.randn(len(self.rules), width) * 0.8)
+        self.name_rule = nn.ModuleDict({name: nn.Linear(width, len(values)) for name, values in self.rules.items()})
         self.blocks = nn.ModuleList(Block(width, heads) for _ in range(depth))
         self.norm = nn.LayerNorm(width)
         self.write_a = nn.ModuleDict({name: nn.Linear(width, size[0], bias=False) for name, size in shapes.items()})
@@ -101,14 +112,32 @@ class Head(nn.Module):
         self.scale_a = {name: (width * size[0]) ** -0.5 for name, size in shapes.items()}
         self.scale_b = REACH / width
 
-    def forward(self, states: list[torch.Tensor]) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
-        """`states` holds the document's hidden states [tokens, hidden] at each tap. Returns (A, B) per (layer, matrix), of shape
-        [rank, inputs] and [rank, outputs]; the LoRA adds (x @ A.T) @ B."""
+    def think(self, states: list[torch.Tensor], only_rules: bool = False) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """Read a document, given its hidden states [tokens, hidden] at each tap. Returns the finished slots of the LoRA and of the rules."""
         document = self.document_norm(sum(tap(even_out(state)) for tap, state in zip(self.taps, states)))
-        slots = (self.layer_slots + self.matrix_slots + self.rank_slots).flatten(0, 2)
+        slots = self.rule_slots if only_rules else torch.cat([(self.layer_slots + self.matrix_slots + self.rank_slots).flatten(0, 2), self.rule_slots])
         for block in self.blocks:
             slots = block(slots, document)
-        slots = self.norm(slots).view(self.layers, len(self.names), self.rank, -1)
+        slots = self.norm(slots)
+        cut = len(slots) - len(self.rules)
+        return slots[:cut], slots[cut:]
+
+    def rule_error(self, slots: torch.Tensor, typology: dict) -> tuple[torch.Tensor, dict[str, bool]]:
+        """How badly the rule slots name a language's rules (mean cross-entropy), and which they name right."""
+        errors, right = [], {}
+        for slot, (name, values) in zip(slots, self.rules.items()):
+            if typology.get(name) in values:
+                scores = self.name_rule[name](slot).float()
+                errors.append(nn.functional.cross_entropy(scores, torch.tensor(values.index(typology[name]), device=scores.device)))
+                right[name] = int(scores.argmax()) == values.index(typology[name])
+        return torch.stack(errors).mean(), right
+
+    def forward(self, states: list[torch.Tensor]) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
+        return self.lora(self.think(states)[0])
+
+    def lora(self, slots: torch.Tensor) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
+        """(A, B) per (layer, matrix), of shape [rank, inputs] and [rank, outputs]; the LoRA adds (x @ A.T) @ B."""
+        slots = slots.view(self.layers, len(self.names), self.rank, -1)
         out = {}
         for i, name in enumerate(self.names):
             a = self.write_a[name](slots[:, i]) * self.gain_a[name] * self.scale_a[name]
@@ -130,6 +159,10 @@ class Patch:
         a, b = self.model.adapter[self.place]
         x = inputs[0]
         return output + (x @ a.to(x.dtype).T) @ b.to(x.dtype)
+
+
+class ReadEnough(Exception):
+    """Stops the model once the layers that are read have run."""
 
 
 class AdaptedModel:
@@ -157,18 +190,43 @@ class AdaptedModel:
 
     @torch.no_grad()
     def read(self, document: str, taps: list[int]) -> list[torch.Tensor]:
-        """What the unchanged model makes of a document: its hidden states after the given layers."""
+        """What the unchanged model makes of a document: its hidden states after the given layers. It stops at the deepest of them."""
         worn, self.adapter = self.adapter, None
         ids = torch.tensor([self.tok(document, add_special_tokens=False)["input_ids"]], device=self.device)
-        states = self.model.model(input_ids=ids, output_hidden_states=True, use_cache=False).hidden_states
-        self.adapter = worn
-        return [states[i][0].float() for i in taps]
+        states = {}
+
+        def keep(number, module, inputs, output):
+            states[number] = (output[0] if isinstance(output, tuple) else output)[0].float()
+            if number == max(taps):
+                raise ReadEnough
+
+        hooks = [self.model.model.layers[number - 1].register_forward_hook(partial(keep, number)) for number in set(taps)]
+        try:
+            self.model.model(input_ids=ids, use_cache=False)
+        except ReadEnough:
+            pass
+        finally:
+            self.adapter = worn
+            for hook in hooks:
+                hook.remove()
+        return [states[number] for number in taps]
+
+    def think(self, head: Head, document: str, only_rules: bool = False) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """The head's finished slots for a document: the LoRA's and the rules'."""
+        states = self.read(document, head.tap_layers)
+        with self.half():
+            return head.think(states, only_rules)
+
+    def half(self):
+        return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
 
     def write(self, head: Head, document: str) -> dict:
         """The LoRA the head writes for a document."""
-        states = self.read(document, head.tap_layers)
-        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-            adapter = head(states)
+        return self.lora(head, self.think(head, document)[0])
+
+    def lora(self, head: Head, slots: torch.Tensor) -> dict:
+        with self.half():
+            adapter = head.lora(slots)
         return {place: (a.float(), b.float()) for place, (a, b) in adapter.items()}
 
     def chat(self, prompt: str, thinking: bool = False) -> str:

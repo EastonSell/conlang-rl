@@ -31,7 +31,14 @@ from . import conlang_gen2 as gen
 START_MODEL = "EastonS/qwen3-1.7b-conlang-r6"
 # Scripts that cost few tokens: each letter is a token or less for Qwen's tokenizer
 CHEAP = ("latin", "latin", "latin", "cyrillic", "greek", "hebrew", "arabic", "hangul", "chinese", "kanji and kana", "manyogana")
-TRAIN_SEED, SCORE_SEED = 5 * 10**9, 4 * 10**9  # away from each other and from version one's seeds
+TRAIN_SEED, SCORE_SEED, READ_SEED = 5 * 10**9, 4 * 10**9, 6 * 10**9  # away from each other and from version one's seeds
+# The grammar settings a document always states, and the values each can have. The head has to name them.
+RULES = {name: sorted(set(gen.KNOBS[name]), key=str) for name in (
+    "order", "adjective", "numeral", "demonstrative", "possessor", "oblique", "case", "plural", "definite", "past", "future", "negation", "possession", "own", "question",
+    "copula", "subject_index", "object_index", "ongoing", "classifiers", "evidential", "dual", "few", "concord", "class_prefix", "gender")}
+
+
+READ_FIRST = 8000
 
 
 def parse_args(argv=None):
@@ -54,6 +61,8 @@ def parse_args(argv=None):
     fit.add_argument("--tokens-per-pass", type=int, default=1536, help="about 2.7 GB of GPU memory per 1,000 with R6, on top of roughly 5; lower it if memory runs out")
     fit.add_argument("--lr", type=float, default=2e-4)
     fit.add_argument("--warmup-steps", type=int, default=100)
+    fit.add_argument("--read-first", type=int, default=READ_FIRST, help="before anything else, this many languages where the head only names the grammar's rules; the model does no tasks, so it is quick")
+    fit.add_argument("--rules", type=float, default=0.1, help="weight of naming the rules after that (0: off)")
     shape = ap.add_argument_group("the head")
     shape.add_argument("--rank", type=int, default=8)
     shape.add_argument("--width", type=int, default=512)
@@ -121,6 +130,13 @@ def keep_as_is(batch):
     return batch[0]
 
 
+def draws_of(lessons: Lessons, start: int, workers: int):
+    """Draws from number `start` on, made ahead of time by other processes."""
+    from torch.utils.data import DataLoader
+
+    return iter(DataLoader(lessons, batch_size=1, sampler=range(start, len(lessons)), num_workers=workers, collate_fn=keep_as_is, prefetch_factor=4 if workers else None))
+
+
 def completion(task: dict) -> tuple[str, str]:
     """A task as (what the model is asked, what it should write)."""
     if task["task"] == "text":
@@ -175,12 +191,19 @@ def passes(tasks: list, budget: int):
         yield part
 
 
-def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int) -> dict[str, list[float]]:
+def stated(lesson: dict) -> dict:
+    """The rules a lesson's document states."""
+    rules = lesson["typology"]
+    return {name: rules[name] for name in RULES if not (name == "order" and rules["free_order"])}
+
+
+def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int, rules: float = 0.0) -> dict[str, list[float]]:
     """Add one language's gradients to the head. The model's pass and the head's are done one after the other, so that the GPU never
-    holds both."""
+    holds both. `rules` is the weight of naming the grammar's rules."""
     import torch
 
-    written = model.write(head, lesson["document"])
+    slots, rule_slots = model.think(head, lesson["document"])
+    written = model.lora(head, slots)
     worn = {place: (a.detach().requires_grad_(), b.detach().requires_grad_()) for place, (a, b) in written.items()}
     model.adapter = worn
     losses = defaultdict(list)
@@ -191,8 +214,71 @@ def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int
             losses[kind].append(error)
     model.adapter = None
     outputs = [tensor for pair in written.values() for tensor in pair]
-    torch.autograd.backward(outputs, [tensor.grad for pair in worn.values() for tensor in pair])
+    gradients = [tensor.grad for pair in worn.values() for tensor in pair]
+    if rules:
+        error, _ = head.rule_error(rule_slots, stated(lesson))
+        losses["rules"].append(error.item())
+        outputs.append(error * rules * share)
+        gradients.append(None)
+    torch.autograd.backward(outputs, gradients)
     return losses
+
+
+def rules_named(model, head, lessons: list[dict]) -> float:
+    """How many of these languages' rules the head names right."""
+    import torch
+
+    right = []
+    with torch.no_grad():
+        for lesson in lessons:
+            right += head.rule_error(model.think(head, lesson["document"], only_rules=True)[1], stated(lesson))[1].values()
+    return sum(right) / len(right)
+
+
+def learn_to_read(args, model, head, optimizer, options: dict, scripts: list, unseen: list[dict], record) -> None:
+    """The head names the rules of new grammars, and the model does no tasks. A language costs one look at its document, so the head sees
+    thousands in the time that hundreds of full steps would take, and starts on its LoRAs able to find the rules."""
+    import torch
+
+    lessons = Lessons(READ_SEED, {**options, "tasks": 1, "contrast": 1.0}, scripts, 1.0, "train")
+    seen, step, began, errors, right = 0, 0, time.time(), [], []
+    per_step = 2 * args.languages_per_step
+    last = max(1, args.read_first // per_step)
+    for found in draws_of(lessons, 0, args.workers):
+        for lesson in found:
+            if len(model.tok(lesson["document"])["input_ids"]) > args.max_document:
+                continue
+            error, named = head.rule_error(model.think(head, lesson["document"], only_rules=True)[1], stated(lesson))
+            (error / per_step).backward()
+            errors.append(error.item())
+            right += named.values()
+            seen += 1
+            if seen % per_step:
+                continue
+            step += 1
+            take_step(head, optimizer, args.lr * min(1.0, step / max(1, args.warmup_steps), 1.1 - step / last))
+            if step % 50 == 0 or step == last:
+                known = rules_named(model, head, unseen)
+                record(reading=seen, rules_loss=mean(errors), rules_right=mean(right), rules_right_new=known, minutes=(time.time() - began) / 60)
+                print(f"learning to read: {seen} languages | {mean(right):.1%} of rules named right, {known:.1%} in the scoring languages | {(time.time() - began) / 60:.1f} min", flush=True)
+                errors, right = [], []
+        if step >= last:
+            return
+
+
+def take_step(head, optimizer, rate: float) -> float:
+    """One optimizer step, unless the gradient is not a number. Returns the gradient's size."""
+    import torch
+
+    norm = float(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
+    for group in optimizer.param_groups:
+        group["lr"] = rate
+    if norm == norm and norm != float("inf"):
+        optimizer.step()
+    else:
+        print("skipped a step: the gradient was not a number", flush=True)
+    optimizer.zero_grad(set_to_none=True)
+    return norm
 
 
 def task_length(task) -> int:
@@ -384,7 +470,7 @@ def main(argv=None) -> None:
         print(f"With the document in its prompt the starting model gets {result['correct']['all']:.1%} of {result['questions']} questions. That is the score to beat.")
         return
 
-    head = model.new_head(rank=args.rank, width=args.width, depth=args.depth)
+    head = model.new_head(rank=args.rank, width=args.width, depth=args.depth, rules=RULES if args.rules or args.read_first else None)
     optimizer = torch.optim.AdamW(head.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
     step = draws = 0
     resume = latest_checkpoint(args.out)
@@ -401,25 +487,36 @@ def main(argv=None) -> None:
     print(f"The head has {sum(p.numel() for p in head.parameters()) / 1e6:.1f} million weights", flush=True)
 
     lessons = Lessons(TRAIN_SEED, options, scripts, args.twins, "train", args.fixed_languages)
-    sampler = range(draws, len(lessons))
-    loader = iter(torch.utils.data.DataLoader(lessons, batch_size=1, sampler=sampler, num_workers=args.workers, collate_fn=keep_as_is,
-                                              prefetch_factor=4 if args.workers else None))
+    loader = draws_of(lessons, draws, args.workers)
     log = open(args.out / "metrics.jsonl", "a", encoding="utf-8")
 
     def record(**values) -> None:
         log.write(json.dumps(values) + "\n")
         log.flush()
 
+    everyone = singles + [lesson for pair in pairs for lesson in pair]
+
     def report() -> None:
         result = score(model, head, singles, pairs, args.tokens_per_pass, start)
+        if head.rules:
+            result["rules"] = rules_named(model, head, everyone)
         record(step=step, score=result)
         loss, correct = result["loss"], result["correct"]
         print(f"== step {step}, new languages: {correct['right/language']:.1%} right, {correct['none/language']:.1%} without the LoRA | "
               f"loss right {loss['right/language']:.3f}, none {loss['none/language']:.3f}, wrong document {loss['wrong/language']:.3f} | "
               f"where one rule differs: own {loss['own rule/language']:.3f}, twin {loss["twin's rule/language"]:.3f} | "
-              f"English {correct.get('right/english') or 0:.1%} with, {correct.get('none/english') or 0:.1%} without", flush=True)
+              f"English {correct.get('right/english') or 0:.1%} with, {correct.get('none/english') or 0:.1%} without"
+              + (f" | rules named {result['rules']:.1%}" if head.rules else ""), flush=True)
 
-    start = score_start(model, singles + [lesson for pair in pairs for lesson in pair], args.tokens_per_pass)
+    if args.read_first and not resume:
+        reader = args.out / "reader.pt"
+        if reader.exists():
+            head.load_state_dict(torch.load(reader, map_location=args.device, weights_only=True))
+        else:
+            learn_to_read(args, model, head, optimizer, options, scripts, everyone, record)
+            torch.save(head.state_dict(), reader)
+        optimizer = torch.optim.AdamW(head.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)  # a new task: forget the old momentum
+    start = score_start(model, everyone, args.tokens_per_pass)
     if not step:
         report()
     started, first, stop = time.time(), step, StopRequest()
@@ -437,18 +534,11 @@ def main(argv=None) -> None:
             waited = time.time() - began
             losses = defaultdict(list)
             for lesson in batch:
-                for kind, values in learn_from(model, head, lesson, encode(model, lesson), 1 / len(batch), args.tokens_per_pass).items():
+                for kind, values in learn_from(model, head, lesson, encode(model, lesson), 1 / len(batch), args.tokens_per_pass, args.rules).items():
                     losses[kind] += values
-            norm = float(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
-            for group in optimizer.param_groups:
-                group["lr"] = args.lr * min(1.0, (step + 1) / max(1, args.warmup_steps))
-            if norm == norm and norm != float("inf"):
-                optimizer.step()
-            else:
-                print(f"step {step + 1}: skipped, the gradient was not a number", flush=True)
-            optimizer.zero_grad(set_to_none=True)
+            norm = take_step(head, optimizer, args.lr * min(1.0, (step + 1) / max(1, args.warmup_steps)))
             step += 1
-            overall = mean(v for kind, values in losses.items() if kind != "english" for v in values)
+            overall = mean(v for kind, values in losses.items() if kind not in ("english", "rules") for v in values)
             record(step=step, loss=overall, by_task={k: mean(v) for k, v in losses.items()}, grad_norm=norm, languages=len(batch), too_long=skipped,
                    seconds=time.time() - began, waited_for_data=waited, minutes=(time.time() - started) / 60)
             if step % 10 == 0 or step - first <= 3:
