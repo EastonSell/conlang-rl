@@ -8,7 +8,7 @@ An answer gives an error at every token. R6's own weights never change; only the
 
 It trains in two stages:
 
-1. **Learning to read.** For 8,000 languages (`--read-first`) the head only names each grammar's rules: word order, where adjectives go, how plural is
+1. **Learning to read.** For 4,000 languages (`--read-first`) the head only names each grammar's rules: word order, where adjectives go, how plural is
    marked, 29 in all. The generator knows the right values. R6 does no tasks, so a language costs one look at its document.
 2. **Learning to write LoRAs.** R6 wears each LoRA and does the language's tasks, and the error trains the head. Naming the rules stays on as a small
    part of the error (`--rules`).
@@ -91,8 +91,22 @@ value gets 48.7%.
 | 16 and 20 | 68.8 | 68.8% |
 | 8, 16, 24 and 28 | 56.4 | 56.4% |
 
-The middle is best, and 12 to 20 are too close to separate. The last layers are the worst, and adding layers did not help. The head used to read four
+The middle is best, and 12 to 20 are too close to separate at two or three starts each. The last layers are the worst, and adding layers did not help. The head used to read four
 depths including the last. Reading only to 16 also saves R6 the work of the last 12 layers.
+
+**With R6 itself: can it learn to read new grammars?** Yes, for small languages in Latin letters. This is the full-size head on layer 16, trained only to name
+rules, and tested on 80 languages in 40 twin pairs that it never trained on. Guessing gets 49%. "Twins" counts the one rule that differs in a pair,
+right for both languages.
+
+| languages trained on | steps of 8 | rules named right | twins |
+|---|---|---|---|
+| 120 | 150 | 88.4% | 18 of 34 |
+| 440 | 150 | 90.5% | 27 of 34 |
+| 472 (another random start) | 240 | 97.0% | 32 of 34 |
+| 472 (the same run, finished) | 320 | 98.6% | 33 of 34 |
+
+The first two runs were cut short. With few languages the head memorized them; with more it learned to tell twins apart. Naming a rule is not yet using it: whether
+the LoRAs translate well is the next question.
 
 **With a small model (SmolLM2, 135 million weights).** These came before the head had to name rules or read one middle layer:
 

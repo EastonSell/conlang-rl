@@ -39,7 +39,7 @@ RULES = {name: sorted(set(gen.KNOBS[name]), key=str) for name in (
     "command", "subordinator", "subordinate_first")}
 
 
-READ_FIRST = 8000
+READ_FIRST, READ_RATE, READ_BATCH = 4000, 3e-4, 8  # a head that saw 472 languages four times with these settings could read new ones
 
 
 def parse_args(argv=None):
@@ -243,21 +243,20 @@ def learn_to_read(args, model, head, optimizer, options: dict, scripts: list, un
 
     lessons = Lessons(READ_SEED, {**options, "tasks": 1, "contrast": 1.0}, scripts, 1.0, "train")
     seen, step, began, errors, right = 0, 0, time.time(), [], []
-    per_step = 2 * args.languages_per_step
-    last = max(1, args.read_first // per_step)
+    last = max(1, args.read_first // READ_BATCH)
     for found in draws_of(lessons, 0, args.workers):
         for lesson in found:
             if len(model.tok(lesson["document"])["input_ids"]) > args.max_document:
                 continue
             error, named = head.rule_error(model.think(head, lesson["document"], only_rules=True)[1], stated(lesson))
-            (error / per_step).backward()
+            (error / READ_BATCH).backward()
             errors.append(error.item())
             right += named.values()
             seen += 1
-            if seen % per_step:
+            if seen % READ_BATCH:
                 continue
             step += 1
-            take_step(head, optimizer, args.lr * min(1.0, step / max(1, args.warmup_steps), 1.1 - step / last))
+            take_step(head, optimizer, READ_RATE * min(1.0, step / 50, 1.1 - step / last))
             if step % 50 == 0 or step == last:
                 known = rules_named(model, head, unseen)
                 record(reading=seen, rules_loss=mean(errors), rules_right=mean(right), rules_right_new=known, minutes=(time.time() - began) / 60)
