@@ -314,6 +314,8 @@ tiny random model.
 - `conlang_rl/conlang_gen.py`: the puzzle generator, copied unchanged from `generator/conlang.py` in
   [EastonS/conlang-translation-puzzles](https://huggingface.co/datasets/EastonS/conlang-translation-puzzles).
 - `conlang_rl/conlang_gen2.py`: version two of the generator, with 90 scripts, real-language grammars and about 1,000 words; see [V2.md](V2.md).
+- `conlang_rl/train_head.py`: trains a network that reads a document about a language and writes a LoRA for it; see [TRAIN_HEAD.md](TRAIN_HEAD.md).
+  `head.py`: the network. `adapt.py`: use it on a document of your own.
 - `conlang_rl/train.py`: the RL loop. `policy.py`: the LoRA model, log-probabilities, gradient sketches and updates.
   `rollout.py`: vLLM sampling with the adapter hot-loaded each step. `grad_ot.py`, `advantages.py`, `grading.py`,
   `puzzles.py`: the pieces above.
