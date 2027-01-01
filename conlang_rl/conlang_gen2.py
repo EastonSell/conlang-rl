@@ -60,7 +60,9 @@ KNOBS = {
     'possession': ('owner suffix', 'owner prefix', 'head suffix', 'head prefix', 'word', 'none'), 'own': ('none', 'suffix', 'prefix'),
     'question': ('start', 'end', 'second', 'verb suffix', 'verb first', 'none'), 'copula': ('verb', 'zero'),
     'syllables': ('simple', 'moderate', 'moderate', 'complex'),
+    'command': ('none', 'suffix', 'suffix', 'prefix', 'before', 'after'), 'subordinator': SIDES, 'subordinate_first': (False, False, True),
 }
+JOINING, SUBORDINATING = ('and', 'but'), ('because', 'when', 'if')
 HELD_OUT_ORDERS = {('OSV', 'ergative'), ('VOS', 'accusative'), ('OVS', 'none')}  # version one's test split, and so the Kaggle benchmark's
 HELD_OUT_SCRIPTS = {'glagolitic', 'syriac', 'kharoshthi', 'cypriot', 'anatolian hieroglyphs', 'alchemical'}  # one of each kind
 HELD_OUT_FAMILIES = 10  # one family in this many
@@ -110,12 +112,13 @@ class Clause:
     subject: Phrase
     verb: str  # 'be' takes an adjective or an indefinite phrase as its object
     object: Phrase | str | None
-    tense: str = 'present'  # present | past | yesterday | long ago | future
+    tense: str = 'present'  # present | past | yesterday | long ago | future | command (its subject is "you")
     negated: bool = False
     question: bool = False  # never negated
     ongoing: bool = False
     source: str = ''  # '' | they say | it seems
     oblique: tuple | None = None  # (role, Phrase)
+    then: tuple | None = None  # (and | but | because | when | if, Clause)
 
 
 def is_pronoun(phrase):
@@ -372,6 +375,10 @@ class Language:
             self.add('question', 'suffix')
         if self.relatives:
             self.add('relative', 'word')
+        if self.command != 'none':
+            self.add('command', self.command)
+        for name in JOINING + SUBORDINATING:
+            self.add(name, 'word')
         if self.number_link and self.base != 'few':
             self.add('number link', 'word')
         if self.writing.type == 'morphemes':  # give out the signs in a fixed order, whatever is written first
@@ -822,10 +829,11 @@ def verb_words(language, verb, tense, subject, object_, atoms, negated=False, on
                 'negation': 'negation' if negated else None, 'source': source or None,
                 'question': 'question' if question and language.question == 'verb suffix' else None}
     object_ = object_ if isinstance(object_, Phrase) and verb != 'be' else None
-    if language.subject_index != 'none' and (language.index_alignment == 'accusative' or object_):
+    command = tense == 'command'
+    if language.subject_index != 'none' and (language.index_alignment == 'accusative' or object_) and not command:
         features['subject'] = index_name(language, 'subject', subject)
         atoms.add(('subject index', language.index_kind, features['subject']))
-    target = subject if language.index_alignment == 'ergative' and not object_ else object_
+    target = (None if command else subject) if language.index_alignment == 'ergative' and not object_ else object_
     if language.object_index != 'none' and target:
         features['object'] = index_name(language, 'object', target)
         atoms.add(('object index', language.index_kind, features['object']))
@@ -895,6 +903,18 @@ def can_incorporate(language, clause):
 
 def realize(language, clause, order=None):
     """The words of a clause, and the facts a solver must have seen to produce it."""
+    if clause.then:
+        link, second = clause.then
+        mine, its = order.split('/') if order else (None, None)
+        first, atoms = realize(language, replace(clause, then=None), mine)
+        other, more = realize(language, second, its)
+        atoms = atoms | more
+        word = marker_word(language, link, atoms)
+        if link in JOINING:
+            return [*first, word, *other], atoms
+        other = [word, *other] if language.subordinator == 'before' else [*other, word]
+        atoms.update({('subordinator', language.subordinator), ('subordinate first', language.subordinate_first)})
+        return [*other, *first] if language.subordinate_first else [*first, *other], atoms
     atoms = set()
     incorporated = clause.object.noun if can_incorporate(language, clause) else None
     copular = clause.verb == 'be'
@@ -903,7 +923,9 @@ def realize(language, clause, order=None):
     parts = {}
     dropped = is_pronoun(clause.subject) and language.drop and language.shows_person and not copular \
         and not (language.index_alignment == 'ergative' and not transitive and 'object:I' not in language.markers)
-    if dropped:
+    if clause.tense == 'command':
+        atoms.add(('command', language.command))
+    elif dropped:
         atoms.add(('pronoun left out',))
     else:
         case = case_for(language, 'subject', clause.verb, transitive, clause.tense, clause.subject)
@@ -954,7 +976,8 @@ def realize(language, clause, order=None):
 def orders(language, clause):
     if not language.free_order:
         return [None]
-    return [''.join(p) for p in permutations('SOV')]
+    each = [''.join(p) for p in permutations('SOV')]
+    return [f'{a}/{b}' for a in each for b in each] if clause.then else each
 
 
 def write(language, words, used=None, question=False):
@@ -1025,6 +1048,13 @@ def english_verb(verb, tense, subject):
 
 
 def english(clause):
+    text = english_clause(clause)
+    if clause.then:
+        text += f' {clause.then[0]} {english_clause(clause.then[1])}'
+    return text[0].upper() + text[1:] + ('?' if clause.question else '.')
+
+
+def english_clause(clause):
     subject = clause.subject
     singular = not subject.plural and not is_pronoun(subject)
     many = subject.plural or subject.noun in ('we', 'you', 'you and I', 'they and I')
@@ -1041,6 +1071,8 @@ def english(clause):
         rest.append(clause.tense)
     be = ('were' if many else 'was') if past else ('am' if subject.noun == 'I' else 'are' if many else 'is')
     no = ['not'] if clause.negated else []
+    if clause.tense == 'command':
+        return ' '.join([*(['do', 'not'] if clause.negated else []), clause.verb, *rest])
     main = {'be': 'being'}.get(clause.verb) or world()['words']['verbs'].get(clause.verb, {'forms': [0, 0, 0]})['forms'][2]
     if clause.verb == 'be' or clause.ongoing:
         tail = [] if clause.verb == 'be' else [main]
@@ -1051,9 +1083,7 @@ def english(clause):
         words = [helper, *words, clause.verb] if clause.question else [*words, helper, *no, clause.verb]
     else:
         words.append(english_verb(clause.verb, clause.tense, subject))
-    text = ' '.join(words + rest)
-    text = {'they say': 'they say that ', 'it seems': 'it seems that '}.get(clause.source, '') + text
-    return text[0].upper() + text[1:] + ('?' if clause.question else '.')
+    return {'they say': 'they say that ', 'it seems': 'it seems that '}.get(clause.source, '') + ' '.join(words + rest)
 
 
 # drawing meanings
@@ -1108,6 +1138,32 @@ def random_count(rng, language):
 
 
 def random_clause(rng, language):
+    """A sentence to say: most are one clause, some are two, and some are commands."""
+    clause, roll = random_simple_clause(rng, language), rng.random()
+    if roll < 0.1:
+        return as_command(clause)
+    if roll < 0.25:
+        return joined(clause, rng.choice(JOINING + SUBORDINATING), random_simple_clause(rng, language))
+    return clause
+
+
+def as_command(clause):
+    """"Take the cup." from "The king took the cup.", or the clause itself if nobody could be told to do it."""
+    if clause.verb == 'be':
+        return clause
+    return replace(clause, subject=Phrase('you', det=''), tense='command', question=False, ongoing=False, source='')
+
+
+def joined(first, link, second):
+    """Two clauses with a linking word. Neither asks or reports, and "when" and "if" keep to one tense, which is not the future."""
+    first, second = replace(first, question=False, source='', then=None), replace(second, question=False, source='', then=None)
+    if link in ('when', 'if'):
+        tense = first.tense if first.tense not in ('future', 'command') else 'present'
+        first, second = replace(first, tense=tense), replace(second, tense=tense)
+    return replace(first, then=(link, second))
+
+
+def random_simple_clause(rng, language):
     vocabulary, words = language.vocabulary, world()['words']['verbs']
     living = vocabulary.of('living')
     tense = rng.choice(language.tenses)
@@ -1147,8 +1203,10 @@ def random_clause(rng, language):
     return Clause(subject, verb, None, tense, negated, question, ongoing, source, oblique)
 
 
-def shown_order(rng, language):
-    return ''.join(rng.sample('SOV', 3)) if language.free_order else None
+def shown_order(rng, language, clause):
+    if not language.free_order:
+        return None
+    return '/'.join(''.join(rng.sample('SOV', 3)) for _ in range(2 if clause.then else 1))
 
 
 # is an English answer the only one?
@@ -1184,6 +1242,13 @@ def phrase_variants(language, phrase, nouns):
 
 
 def clause_variants(language, clause):
+    """Every sentence one change away that the language could mean."""
+    if clause.then:
+        link, second = clause.then
+        first = replace(clause, then=None)
+        out = [replace(v, then=(link, second)) for v in clause_variants(language, first) if not (v.question or v.source)]
+        out += [replace(clause, then=(link, v)) for v in clause_variants(language, second) if not (v.question or v.source)]
+        return out + [replace(clause, then=(other, second)) for other in JOINING + SUBORDINATING if other != link] + [replace(second, then=(link, first))]
     vocabulary = language.vocabulary
     if clause.verb == 'be':
         verbs = []
@@ -1193,15 +1258,21 @@ def clause_variants(language, clause):
         verbs = vocabulary.transitive if clause.object else vocabulary.intransitive
     out = [replace(clause, verb=v) for v in verbs if v != clause.verb]
     out += [replace(clause, tense=t) for t in language.tenses if t != clause.tense]
-    if not clause.question:
+    command = clause.tense == 'command'
+    if command:
+        out.append(replace(clause, negated=not clause.negated))
+    elif clause.subject.noun == 'you':
+        out.append(as_command(clause))
+    if not clause.question and not command:
         out.append(replace(clause, negated=not clause.negated))
         if language.evidential:
             out += [replace(clause, source=s) for s in ('', 'they say', 'it seems') if s != clause.source]
-    if not clause.negated and not clause.source:
+    if not clause.negated and not clause.source and not command:
         out.append(replace(clause, question=not clause.question))
-    if language.ongoing and clause.verb != 'be':
+    if language.ongoing and clause.verb != 'be' and not command:
         out.append(replace(clause, ongoing=not clause.ongoing))
-    out += [replace(clause, subject=p) for p in phrase_variants(language, clause.subject, vocabulary.nouns)]
+    if not command:
+        out += [replace(clause, subject=p) for p in phrase_variants(language, clause.subject, vocabulary.nouns)]
     if isinstance(clause.object, str):
         out += [replace(clause, object=a) for a in vocabulary.adjectives if a != clause.object]
     elif clause.object:
@@ -1364,6 +1435,12 @@ def sketch(language):
         lines.append('- "I", "we" and "you" as subjects are left out, since the verb shows them (but not with "be").')
     if l.incorporation:
         lines.append('- A single object with "a" and no other words loses its marking and is joined to the front of the verb root as one word; the verb then counts as having no object. This does not happen inside relative clauses.')
+    lines.append('- A command ("Take the cup.") leaves out "you", and the verb takes no tense and no ending for the subject; '
+                 + ('nothing else marks it.' if l.command == 'none' else f"it is marked {say(l, 'command', 'verb')}."))
+    link = {name: f'"{l.show(l.markers[name].form)}"' for name in JOINING + SUBORDINATING}
+    lines.append(f"- Two clauses, each built like a sentence of its own, can be joined. {link['and']} (and) and {link['but']} (but) stand between them. {link['because']} (because), "
+                 f"{link['when']} (when) and {link['if']} (if) stand at the {'start' if l.subordinator == 'before' else 'end'} of their clause, and that clause comes "
+                 + ('first.' if l.subordinate_first else 'last.'))
     irregular = [name for name, _ in l.irregular]
     if irregular:
         lines.append('- Irregular forms in the glossary replace the root together with its plural or past marking; other markers attach to them as usual.')
@@ -1380,7 +1457,7 @@ def sketch(language):
                      f"\"{l.show(l.markers['relative'].form)}\" at their {'start' if l.relativizer == 'before' else 'end'} and come {l.relative} the noun phrase they describe.")
     lines.append('- Inside a noun phrase, from the noun outward: adjective, number, this or that, possessor; marker words go outside all of these.')
     parts = {'number': 'plural (or two, or a few)', 'case': 'subject, object, in, from, with, for, to', 'definite': 'the', 'possession': 'possession', 'own': 'my, our, your',
-             'tense': 'tense', 'ongoing': 'in progress', 'negation': 'negation', 'subject': 'subject ending', 'object': 'object ending', 'source': 'they say, it seems',
+             'tense': 'tense or command', 'ongoing': 'in progress', 'negation': 'negation', 'subject': 'subject ending', 'object': 'object ending', 'source': 'they say, it seems',
              'question': 'question'}
     lines.append('- Changes inside the root come first. Then endings, prefixes and marker words attach from the root outward in this order. Nouns: '
                  + '; '.join(parts[s] for s in l.noun_slots) + '. Verbs: ' + '; '.join(parts[s] for s in l.verb_slots) + '.')
@@ -1457,7 +1534,8 @@ def choose_examples(rng, language, target, needed, mode):
             return None
         best = None
         for _ in range(4 if mode == 'grammar' else 40):
-            clause, order = near_clause(rng, language, target) if mode == 'olympiad' else random_clause(rng, language), shown_order(rng, language)
+            clause = near_clause(rng, language, target) if mode == 'olympiad' else random_clause(rng, language)
+            order = shown_order(rng, language, clause)
             atoms = realize(language, clause, order)[1]
             if english(clause) == meaning or len(atoms & needed) > limit or any(clause == e for e, _ in examples):
                 continue
@@ -1473,7 +1551,13 @@ def choose_examples(rng, language, target, needed, mode):
 
 def near_clause(rng, language, target):
     """A random clause that borrows a piece of the target, so that examples cover it in reasonable number."""
-    clause = random_clause(rng, language)
+    if target.then and rng.random() < 0.7:  # half of it, or its linking word between two others
+        link, second = target.then
+        half = rng.choice((replace(target, then=None), second, None))
+        return near_clause(rng, language, half) if half else joined(random_simple_clause(rng, language), link, random_simple_clause(rng, language))
+    clause = random_simple_clause(rng, language)
+    if target.tense == 'command':
+        return as_command(clause) if rng.random() < 0.3 else clause
     roll = rng.random()
     if roll < 0.25 and not (isinstance(target.subject, Phrase) and target.subject.relative):
         if clause.verb != 'be' and (not isinstance(clause.object, Phrase) or clause.object.noun != target.subject.noun):
@@ -1567,7 +1651,7 @@ def build_puzzle(seed, mode, direction=None, script=None, world_kind='mixed', la
         rng = pick(seed, 'puzzle')
         direction = direction or rng.choice(('to_language', 'to_english'))
         target = random_clause(rng, found)
-        return puzzle_from(found, mode, direction, target, shown_order(rng, found), rng)
+        return puzzle_from(found, mode, direction, target, shown_order(rng, found, target), rng)
     except Exhausted:
         return None
 
@@ -1579,7 +1663,7 @@ def flips(language):
     other_side = {'before': 'after', 'after': 'before', 'prefix': 'suffix', 'suffix': 'prefix', 'start': 'end', 'end': 'start'}
     out = [{'order': o} for o in ORDERS if o != language.order and not language.free_order]
     for name in ('adjective', 'numeral', 'demonstrative', 'possessor', 'relative', 'relativizer', 'adposition', 'case_place', 'plural', 'definite', 'past', 'future',
-                 'negation', 'subject_index', 'object_index', 'question'):
+                 'negation', 'subject_index', 'object_index', 'question', 'command', 'subordinator'):
         value = language.knobs[name]
         if value in other_side and getattr(language, name) == value:
             out.append({name: other_side[value]})
@@ -1590,7 +1674,7 @@ def flips(language):
 
 def can_say(language, clause):
     """Whether a clause drawn for one twin has a form in the other: a change of word order can cost a language its relative clauses."""
-    return language.relatives or is_pronoun(clause.subject) or not clause.subject.relative
+    return (language.relatives or is_pronoun(clause.subject) or not clause.subject.relative) and (not clause.then or can_say(language, clause.then[1]))
 
 
 def build_twins(seed, mode='grammar', script=None, world_kind='mixed'):
@@ -1604,7 +1688,8 @@ def build_twins(seed, mode='grammar', script=None, world_kind='mixed'):
         change = rng.choice(options)
         second_language = random_language(seed, world_kind, script, change=change)
         for _ in range(60):
-            target, order = random_clause(rng, first), shown_order(rng, first)
+            target = random_clause(rng, first)
+            order = shown_order(rng, first, target)
             if can_say(second_language, target) and sentence(first, target, order) != sentence(second_language, target, order):
                 pair = [puzzle_from(l, mode, 'to_language', target, order, pick(seed, 'twin examples')) for l in (first, second_language)]
                 if None in pair:
@@ -1643,7 +1728,7 @@ def build_lesson(seed, tasks=24, size=4, mix=None, script=None, world_kind='mixe
             clause = random_clause(rng, found)
             if english(clause) not in seen:
                 seen.add(english(clause))
-                return clause, shown_order(rng, found)
+                return clause, shown_order(rng, found, clause)
     shown = []
     latin = found.script == 'latin'
     for i in range(12):
@@ -1693,7 +1778,8 @@ def contrasts(first, second, rng, count):
     language. None if the rule hardly ever shows."""
     found, seen = [], set()
     for _ in range(40 * count):
-        clause, order = random_clause(rng, first), shown_order(rng, first)
+        clause = random_clause(rng, first)
+        order = shown_order(rng, first, clause)
         if english(clause) in seen or not can_say(second, clause):
             continue
         answers = [{sentence(language, clause, o) for o in orders(language, clause)} for language in (first, second)]
@@ -1854,11 +1940,11 @@ def selftest(count, start, script=None, world_kind='mixed'):
             rng = pick(puzzle['seed'], 'puzzle')
             rng.choice(('to_language', 'to_english'))
             target = random_clause(rng, language)
-            text, meaning = sentence(language, target, shown_order(rng, language)), english(target)
+            text, meaning = sentence(language, target, shown_order(rng, language, target)), english(target)
             rng = pick(puzzle['seed'], 'search')
             for _ in range(1500):
                 other = random_clause(rng, language)
-                if english(other) != meaning and sentence(language, other, shown_order(rng, language)) == text:
+                if english(other) != meaning and sentence(language, other, shown_order(rng, language, other)) == text:
                     out['with_a_second_meaning'] += 1
                     break
     return {**out, 'scripts': len(out['scripts']), 'real_languages': len(out['real_languages'] - {None})}
