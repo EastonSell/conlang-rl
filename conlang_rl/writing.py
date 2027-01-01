@@ -140,6 +140,7 @@ class Word:
         self.morphs = [[label, list(segments), 'root' if lemma else 'affix']]  # a grammar word such as "the" has no root
         self.changed = False  # the root's own sounds were altered
         self.plural = False
+        self.written = None  # its spelling, where the same finished word is compared many times
 
     def segments(self):
         return [segment for _, sounds, _ in self.morphs for segment in sounds]

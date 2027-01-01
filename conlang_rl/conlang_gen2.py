@@ -147,6 +147,7 @@ class Language:
         for name, value in knobs.items():
             setattr(self, name, value)
         self.consonants, self.vowels, self.tones = consonants, vowels, tones
+        self.memo = None  # finished phrases and verbs by what they say, while `ambiguous` tries many clauses that share them
         self.settle()
         self.writing = Orthography(script, pick(seed, 'script'), consonants, vowels, tones, loss=self.syllables != 'complex')
         self.script = script
@@ -717,6 +718,15 @@ def count_words(language, number, atoms):
 
 def noun_phrase(language, phrase, case, atoms, owner=False):
     """The words of a phrase. `case` is a marker's name or None; `owner` marks a possessor."""
+    if language.memo is None:
+        return build_noun_phrase(language, phrase, case, atoms, owner)
+    key = phrase, case, owner
+    if key not in language.memo:
+        language.memo[key] = build_noun_phrase(language, phrase, case, atoms, owner)
+    return language.memo[key]
+
+
+def build_noun_phrase(language, phrase, case, atoms, owner):
     place = language.possession.split()
     features = {'case': case}
     if owner and place[0] == 'owner':
@@ -821,6 +831,15 @@ def verb_words(language, verb, tense, subject, object_, atoms, negated=False, on
         atoms.add(('object index', language.index_kind, features['object']))
     if language.index_kind == 'class':
         atoms.update(('class', p.noun) for p in (subject, object_) if p and not is_pronoun(p))
+    if language.memo is None:
+        return build_verb(language, verb, tense, features, atoms, incorporated)
+    key = verb, tense, tuple(features.items()), incorporated
+    if key not in language.memo:
+        language.memo[key] = build_verb(language, verb, tense, features, atoms, incorporated)
+    return language.memo[key]
+
+
+def build_verb(language, verb, tense, features, atoms, incorporated):
     word = root_word(language, verb, 'verb', atoms)
     irregular = language.irregular.get((verb, 'past')) if tense == 'past' else None
     if irregular:
@@ -940,7 +959,11 @@ def orders(language, clause):
 
 def write(language, words, used=None, question=False):
     """A sentence in the language's script. Only a language whose questions look like statements writes a question mark."""
-    return language.writing.join(words, used) + ('?' if question and language.question == 'none' else '')
+    return language.writing.join(words, used) + question_mark(language, question)
+
+
+def question_mark(language, question):
+    return '?' if question and language.question == 'none' else ''
 
 
 def speak(language, words):
@@ -1202,10 +1225,24 @@ def ambiguous(language, target, text, rng):
     if loose:
         for variant in rng.sample(near, min(12, len(near))):
             shown += clause_variants(language, variant)
-    for variant in near + shown:
-        if english(variant) != meaning and any(sentence(language, variant, o) == text for o in orders(language, variant)):
-            return True
-    return False
+    language.memo = {}
+    try:
+        return any(says(language, variant, order, text) and english(variant) != meaning for variant in near + shown for order in orders(language, variant))
+    finally:
+        language.memo = None
+
+
+def says(language, clause, order, text):
+    """Whether `text` is how the language writes a clause. It stops at the first word that differs."""
+    writing, at = language.writing, 0
+    for i, word in enumerate(realize(language, clause, order)[0]):
+        if word.written is None:
+            word.written = writing.spell(word)
+        piece = writing.divider + word.written if i else word.written
+        if not text.startswith(piece, at):
+            return False
+        at += len(piece)
+    return text[at:] == question_mark(language, clause.question)
 
 
 # describing a language
