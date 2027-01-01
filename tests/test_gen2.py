@@ -1,5 +1,8 @@
 """Version two of the generator: every rule is stated, every sign is in the key, and the grader sees what matters."""
+import os
 import random
+import subprocess
+import sys
 import unicodedata
 
 import pytest
@@ -97,6 +100,15 @@ def test_answers_are_accepted_and_puzzles_repeat():
                 assert gen.build_puzzle(seed, mode) == puzzle
                 assert all(gen.check(puzzle, f'x<answer>{a}</answer>') for a in puzzle['answers'])
                 assert not gen.check(puzzle, '<answer>no</answer>')
+
+
+def test_seeds_mean_the_same_in_another_process():
+    """Python orders sets of words differently in every process, so rebuilding in this one proves too little."""
+    code = ('import hashlib, json; from conlang_rl import conlang_gen2 as gen; '
+            'made = [gen.build_puzzle(s, ("grammar", "olympiad")[s % 2]) for s in range(27_000_000, 27_000_150)] + [gen.build_lesson(s) for s in range(27_100_000, 27_100_010)]; '
+            'print(hashlib.sha256(json.dumps(made, sort_keys=True).encode()).hexdigest())')
+    seen = {subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True, env={**os.environ, 'PYTHONHASHSEED': str(i)}).stdout for i in (1, 2, 3)}
+    assert len(seen) == 1
 
 
 def test_examples_show_every_fact_an_olympiad_puzzle_needs():

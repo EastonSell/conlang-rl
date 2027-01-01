@@ -488,7 +488,7 @@ class Orthography:
             self.note(used, 'maya', sign, '')
             out.append(sign)
             i += 1
-        for symbol in {s for s, _ in segments}:
+        for symbol in dict.fromkeys(s for s, _ in segments):
             self.note(used, 'letters', self.signs[symbol], symbol)
         return '-'.join(out)
 

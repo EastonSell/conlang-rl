@@ -436,7 +436,7 @@ class Vocabulary:
         giving = sorted(v for v in verbs if 'give' in verbs[v]['frames'] and v not in self.transitive)
         self.giving = rng.sample(giving, min(max(1, size // 3), len(giving)))
         nouns = nouns_for('living', 3 + size) + nouns_for('concrete', size) + nouns_for('place', size) + nouns_for('tool', max(1, size // 2))
-        for kind in {verbs[v]['frames']['object'] for v in self.transitive} - {'any', 'living'}:
+        for kind in sorted({verbs[v]['frames']['object'] for v in self.transitive} - {'any', 'living'}):  # sorted: a set's order changes from run to run
             nouns += nouns_for(kind, size)
         other = [n for kind in by_kind for n in by_kind[kind]]
         nouns += rng.sample(other, min(size, len(other)))
