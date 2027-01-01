@@ -221,7 +221,7 @@ def test_twin_lessons_test_the_rule_that_differs():
         if not pair:
             continue
         made += 1
-        answers = [{t['english']: set(t['answers']) for t in lesson['tasks'] if t['task'] == 'to_language'} for lesson in pair]
+        answers = [{t['english']: set(t['answers']) for t in lesson['tasks'] if t['task'].startswith('to_language')} for lesson in pair]
         opposed = [e for e in answers[0] if e in answers[1] and not answers[0][e] & answers[1][e]]
         assert len(opposed) >= 4 and len(pair[0]['tasks']) == len(pair[1]['tasks']) <= 12
         for lesson in pair:  # every sign an answer needs is in its document
@@ -242,3 +242,20 @@ def test_plain_english_answers():
     for _ in range(500):
         task = english_task(rng)
         assert task['answers'][0] and task['prompt']
+
+
+# lessons
+
+def test_tasks_that_need_only_the_words_or_only_the_grammar():
+    kinds = set()
+    for seed in range(28_000_000, 28_000_040):
+        lesson = gen.build_lesson(seed, size=1, mix={'words': 1, 'to_language_words_given': 1, 'to_english_words_given': 1, 'to_language': 1}, tasks=8)
+        for task in lesson['tasks'] if lesson else []:
+            kinds.add(task['task'])
+            assert ('\nWords: ' in task['prompt']) == task['task'].endswith('_words_given')
+            if task['task'] == 'words':
+                glossary = next(line for line in lesson['document'].split('\n') if line.startswith('Glossary'))
+                for name, form in zip(task['english'].split(', '), task['text'].split(', ')):
+                    assert f'{name} = ' in glossary and form in glossary.split(f'{name} = ', 1)[1].split(', ')[0], (seed, name, form)
+            assert lesson['document'] not in task['prompt']
+    assert kinds == {'words', 'to_language', 'to_language_words_given', 'to_english_words_given'}
