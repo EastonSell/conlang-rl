@@ -1718,10 +1718,10 @@ def lesson_mix(english=0.2):
 
 
 def word_list(language, words, used):
-    """The glossary lines for the words of one sentence."""
+    """The glossary lines for the words of one sentence, in alphabetical order: their order in the sentence would give the grammar away."""
     lemmas = dict.fromkeys(w.lemma for w in words if w.lemma)
     lemmas.update(dict.fromkeys(m[0] for w in words for m in w.morphs if m[2] == 'root' and m[0] in language.roots))  # a noun inside a verb
-    return glossary(language, list(lemmas), used).replace('Glossary', 'Words', 1)
+    return glossary(language, sorted(lemmas), used).replace('Glossary', 'Words', 1)
 
 
 def with_words(language, task, words, used):
