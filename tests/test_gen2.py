@@ -246,6 +246,18 @@ def test_plain_english_answers():
 
 # lessons
 
+def test_given_words_do_not_give_away_the_grammar():
+    """Twins differ in one rule. If it shows in the prompt of a task, the adapter has nothing to add."""
+    compared = 0
+    for seed in range(28_200_000, 28_200_120):
+        pair = gen.build_twin_lessons(seed, tasks=8, size=1, script='latin', mix={'to_language_words_given': 1})
+        for one, two in zip(*(lesson['tasks'] for lesson in pair)) if pair else []:
+            if one['task'].endswith('_words_given') and one['english'] == two['english'] and not set(one['answers']) & set(two['answers']):
+                assert one['prompt'] == two['prompt']
+                compared += 1
+    assert compared > 200
+
+
 def test_tasks_that_need_only_the_words_or_only_the_grammar():
     kinds = set()
     for seed in range(28_000_000, 28_000_040):
