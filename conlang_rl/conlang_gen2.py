@@ -1743,7 +1743,7 @@ def normalize(text, spaces=True):
     text = ''.join(unicodedata.normalize('NFKC', c) if '\ufb1d' <= c <= '\ufefc' or '\uff01' <= c <= '\uff5e' else c for c in text)
     text = unicodedata.normalize('NFC', text.lower()).translate(APOSTROPHES).translate(FOLD).translate(PUNCTUATION)
     text = ''.join(c for c in text if unicodedata.category(c) != 'Cf' and not ('\u0591' <= c <= '\u05c7' or '\u064b' <= c <= '\u065f'))
-    return ('' if not spaces else ' ').join(text.split())
+    return unicodedata.normalize('NFC', ('' if not spaces else ' ').join(text.split()))  # again: closing a gap can bring marks together
 
 
 def check(puzzle, response):

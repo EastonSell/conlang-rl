@@ -1,4 +1,5 @@
 """Version two of the generator: every rule is stated, every sign is in the key, and the grader sees what matters."""
+import json
 import os
 import random
 import subprocess
@@ -199,3 +200,38 @@ def test_plain_english_answers():
     for _ in range(500):
         task = english_task(rng)
         assert task['answers'][0] and task['prompt']
+
+
+# the RL trainer's stream
+
+def test_the_stream_gives_training_puzzles_of_every_kind_and_resumes():
+    from conlang_rl.puzzles import WidePuzzleStream
+
+    stream = WidePuzzleStream(length=len, room=6000)
+    first = [stream.build(bucket) for bucket in stream.base]
+    assert {p['bucket'][1] for p in first} == set(gen.script_groups())
+    assert all(len(p['prompt']) <= 6000 and p['answers'] for p in first)
+    saved = json.loads(json.dumps(stream.state_dict()))
+    after = stream.sample(10)
+    again = WidePuzzleStream(length=len, room=6000)
+    again.load_state_dict(saved)
+    assert again.sample(10) == after
+
+
+def test_the_rl_trainer_grades_marks_and_spaces_as_version_two_does():
+    from conlang_rl.grading import grade
+    from conlang_rl.puzzles import WidePuzzleStream
+    from conlang_rl.train import how_to_compare
+
+    assert how_to_compare({'answers': ['x']}) == {}  # version one's grader stays as it was
+    stream, lost = WidePuzzleStream(), 0
+    for puzzle in stream.sample(150):
+        right, compare = puzzle['answers'][0], how_to_compare(puzzle)
+        assert grade(f'<think>hm</think>So <answer> {right} </answer>', puzzle['answers'], **compare).correct
+        if not puzzle['spaces']:
+            assert grade('<answer>' + ' '.join(right) + '</answer>', puzzle['answers'], **compare).correct
+        bare = ''.join(c for c in unicodedata.normalize('NFD', right) if not unicodedata.category(c).startswith('M'))
+        if bare != unicodedata.normalize('NFD', right) and puzzle['bucket'][1] in ('alphabet', 'abugida', 'latin', 'syllabary'):
+            lost += 1
+            assert not grade(f'<answer>{bare}</answer>', puzzle['answers'], **compare).correct
+    assert lost > 10
