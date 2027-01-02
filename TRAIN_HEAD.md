@@ -10,8 +10,12 @@ It trains in two stages:
 
 1. **Learning to read.** For 4,000 languages (`--read-first`) the head only names each grammar's rules: word order, where adjectives go, how plural is
    marked, 29 in all. The generator knows the right values. R6 does no tasks, so a language costs one look at its document.
-2. **Learning to write LoRAs.** R6 wears each LoRA and does the language's tasks, and the error trains the head. Naming the rules stays on as a small
-   part of the error (`--rules`).
+2. **Learning to write LoRAs.** R6 wears each LoRA and does the language's tasks, and the error trains the head. Some tasks need only the words and some
+   only the grammar. Naming the rules stays on as a small part of the error (`--rules`).
+
+Most languages come as twins that differ in one rule. At the one word where twins' answers to the same sentence part, the head is also trained to choose its
+own language's next word over its twin's (`--fork`). Without that it learns to write one LoRA for every language, because spelling pays far more in
+the ordinary error than grammar does.
 
 ## Run it
 
@@ -44,13 +48,14 @@ Every 250 steps it scores held-out languages and prints one line:
 | right | the LoRA from the language's own document |
 | none | no LoRA: guessing |
 | wrong document | the LoRA from another language's document |
-| own / twin | sentences where one rule matters, with the LoRA of the language itself or of a twin that differs in that rule |
+| only words / only grammar | tasks that ask for words from the glossary, and translations whose words are given |
+| where twins part | how often a LoRA takes its own language's way rather than its twin's. **50% means it ignores the document** |
 | English | plain English tasks with and without the LoRA |
 | rules named | how many of these languages' rules the head names right; guessing the commonest gets about half |
 
 - **rules named stays near half:** the head cannot read yet. Nothing after that can work. Raise `--read-first`.
 - **right is no better than wrong document:** the head ignores what it reads.
-- **right beats wrong, but own is no better than twin:** it has learned words, not rules.
+- **where twins part stays at 50%:** it does not steer by the rules yet. This is the first number that should move. In the small test below it took a few hundred steps.
 - **English with the LoRA falls below without:** raise `--english`.
 
 Everything is in `runs/<name>/metrics.jsonl`.
@@ -66,9 +71,14 @@ The folder is a normal peft LoRA for R6, so vLLM and peft load it.
 
 ## The head
 
-About 26 million weights by default. R6 reads the document up to layer 16 of 28, and the head looks at its hidden states there. One learned slot per layer,
-matrix and rank (28 x 3 x 8) reads them through four attention blocks, and becomes one row of the LoRA's A and B on `q_proj`, `v_proj` and `down_proj`.
-Another 29 slots have to name the grammar's rules, and the LoRA's slots can look at them. It begins by writing an empty LoRA. This is the approach of Sakana AI's
+About 30 million weights by default. R6 reads the document up to layer 16 of 28, and the head looks at its hidden states there through four attention
+blocks. 29 slots have to name the grammar's rules. The LoRA goes on `q_proj`, `v_proj` and `down_proj`, and its 8 ranks come in three kinds:
+
+- **4 shared ranks** are the same for every language. They are an ordinary LoRA, trained directly.
+- **2 ranks are written from the named rules** and nothing else.
+- **2 ranks are written from everything found in the document**, which the words need.
+
+The last two are written from how far a document is from the usual one, because documents have far more in common than not. It begins by writing an empty LoRA. This is the approach of Sakana AI's
 [Text-to-LoRA](https://arxiv.org/abs/2506.06105) and [Doc-to-LoRA](https://pub.sakana.ai/doc-to-lora/), pointed at whole languages.
 
 ## What testing showed
@@ -108,7 +118,28 @@ right for both languages.
 The first two runs were cut short. With few languages the head memorized them; with more it learned to tell twins apart. Naming a rule is not yet using it: whether
 the LoRAs translate well is the next question.
 
-**With a small model (SmolLM2, 135 million weights).** These came before the head had to name rules or read one middle layer:
+**With a small model: do the LoRAs steer languages it has never seen?** It has started to. This used SmolLM2 (135 million weights), one vocabulary, and six
+rules that vary. It trained on 116 combinations of those rules and was scored on 12 others, with sentences' words given. "Shift" is how far swapping in the
+twin's LoRA moves the choice where the twins part (log odds); 0 means no steering.
+
+| step | shift | takes its own way |
+|---|---|---|
+| 40 | 0.1 | 52% |
+| 80 | 0.4 | 57% |
+| 120 | 0.4 | 54% |
+| 160 | 1.1 | 61% |
+| 200 | 1.1 | 62% |
+| 240 | 1.5 | 60% |
+| 280 | 1.9 | 57% |
+| 320 | 2.8 | 73% |
+
+The run was stopped there, still improving. It is one random start and 116 choices per score, so single percentages are rough; the steady rise of the shift is
+the better evidence. On just one pair of twins, with a version that had only the rule-written ranks, it took its own way 86 to 94% of the time after 20 to 40 steps.
+
+What did not work on the way, each run for 50 to 140 steps: the ordinary error alone, preferring the whole answer over the twin's, and ranks that saw
+the rules mixed with everything else. None moved off 50% or its equivalent. Learning new words from a document is **not** shown yet.
+
+**Earlier tests with the small model.** These came before the head had to name rules or read one middle layer:
 
 - **Step size.** At first one step changed the LoRA about 90 times more than an ordinary LoRA step, and the model was wrecked by step 3. `REACH` in
   `head.py` fixes the scale. If the loss jumps around, lower `--lr` first.
@@ -117,5 +148,3 @@ the LoRAs translate well is the next question.
 - **More languages help.** About 33% with 50 twin pairs (guessing: 30%), about 41% with 125 (guessing: 33%).
 - **Twins.** On four fixed languages it learned the words first. The LoRAs of twins came apart after about 70 steps: loss 0.002 with a language's own
   LoRA against 0.15 with its twin's.
-
-So expect `right` to pull away from `wrong document` first, and `own` from `twin` much later.
