@@ -222,7 +222,7 @@ def test_twin_lessons_test_the_rule_that_differs():
         if not pair:
             continue
         made += 1
-        answers = [{t['english']: set(t['answers']) for t in lesson['tasks'] if t['task'] == 'to_language'} for lesson in pair]
+        answers = [{t['english']: set(t['answers']) for t in lesson['tasks'] if t['task'].startswith('to_language')} for lesson in pair]
         opposed = [e for e in answers[0] if e in answers[1] and not answers[0][e] & answers[1][e]]
         assert len(opposed) >= 4 and len(pair[0]['tasks']) == len(pair[1]['tasks']) <= 12
         for lesson in pair:  # every sign an answer needs is in its document
@@ -278,3 +278,30 @@ def test_the_rl_trainer_grades_marks_and_spaces_as_version_two_does():
             lost += 1
             assert not grade(f'<answer>{bare}</answer>', puzzle['answers'], **compare).correct
     assert lost > 10
+# lessons
+
+def test_given_words_do_not_give_away_the_grammar():
+    """Twins differ in one rule. If it shows in the prompt of a task, the adapter has nothing to add."""
+    compared = 0
+    for seed in range(28_200_000, 28_200_120):
+        pair = gen.build_twin_lessons(seed, tasks=8, size=1, script='latin', mix={'to_language_words_given': 1})
+        for one, two in zip(*(lesson['tasks'] for lesson in pair)) if pair else []:
+            if one['task'].endswith('_words_given') and one['english'] == two['english'] and not set(one['answers']) & set(two['answers']):
+                assert one['prompt'] == two['prompt']
+                compared += 1
+    assert compared > 200
+
+
+def test_tasks_that_need_only_the_words_or_only_the_grammar():
+    kinds = set()
+    for seed in range(28_000_000, 28_000_040):
+        lesson = gen.build_lesson(seed, size=1, mix={'words': 1, 'to_language_words_given': 1, 'to_english_words_given': 1, 'to_language': 1}, tasks=8)
+        for task in lesson['tasks'] if lesson else []:
+            kinds.add(task['task'])
+            assert ('\nWords: ' in task['prompt']) == task['task'].endswith('_words_given')
+            if task['task'] == 'words':
+                glossary = next(line for line in lesson['document'].split('\n') if line.startswith('Glossary'))
+                for name, form in zip(task['english'].split(', '), task['text'].split(', ')):
+                    assert f'{name} = ' in glossary and form in glossary.split(f'{name} = ', 1)[1].split(', ')[0], (seed, name, form)
+            assert lesson['document'] not in task['prompt']
+    assert kinds == {'words', 'to_language', 'to_language_words_given', 'to_english_words_given'}
