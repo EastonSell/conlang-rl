@@ -39,6 +39,7 @@ RULES = {name: sorted(set(gen.KNOBS[name]), key=str) for name in (
     "command", "subordinator", "subordinate_first")}
 
 
+CONTRAST = 0.5  # the share of a twin's tasks that the one different rule changes
 READ_FIRST, READ_RATE, READ_BATCH = 4000, 3e-4, 8  # a head that saw 472 languages four times with these settings could read new ones
 
 
@@ -63,6 +64,7 @@ def parse_args(argv=None):
     fit.add_argument("--lr", type=float, default=2e-4)
     fit.add_argument("--warmup-steps", type=int, default=100)
     fit.add_argument("--read-first", type=int, default=READ_FIRST, help="before anything else, this many languages where the head only names the grammar's rules; the model does no tasks, so it is quick")
+    fit.add_argument("--fork", type=float, default=1.0, help="weight of choosing the language's next word over its twin's, at the one place where their answers part")
     fit.add_argument("--rules", type=float, default=0.1, help="weight of naming the rules after that (0: off)")
     shape = ap.add_argument_group("the head")
     shape.add_argument("--rank", type=int, default=8)
@@ -109,6 +111,7 @@ class Lessons:
         return 10**9
 
     def __getitem__(self, i: int) -> list[dict]:
+        """Twins also get `rival` on the sentences that their one rule changes: what the other twin would say."""
         seed = self.first_seed + (i % self.fixed if self.fixed else i)
         rng = random.Random(seed)
         script = rng.choice(self.scripts)
@@ -117,11 +120,18 @@ class Lessons:
         else:
             options = self.options
         if rng.random() < self.twins:
-            found = gen.build_twin_lessons(seed, script=script, **options) or []
+            found = gen.build_twin_lessons(seed, script=script, **{"contrast": CONTRAST, **options}) or []
         else:
             found = [gen.build_lesson(seed, script=script, **options)]
         if None in found or any(lesson["split"] != self.split for lesson in found):
             return []
+        if len(found) == 2:
+            for lesson, other in (found, found[::-1]):
+                said = {(t["task"], t["english"]): t for t in other["tasks"] if t["task"].startswith("to_language")}
+                for task in lesson["tasks"]:
+                    rival = said.get((task["task"], task.get("english")))
+                    if rival and not set(rival["answers"]) & set(task["answers"]):
+                        task["rival"] = rival["text"]
         return found
 
 
@@ -145,29 +155,35 @@ def completion(task: dict) -> tuple[str, str]:
     return task["prompt"], f"<answer>{answer}</answer>"
 
 
-def encode(model, lesson: dict) -> list[tuple[list[int], int, str]]:
-    """Each task's tokens, how many of them are the question, and its kind."""
+def encode(model, lesson: dict) -> list[tuple[list[int], int, str, tuple | None]]:
+    """Each task's tokens, how many of them are the question, its kind, and its fork: where the twin's answer parts from this one, the token
+    that comes next here, and the one that comes next in the twin."""
     out = []
     for task in lesson["tasks"]:
         if task["task"] == "text":
             task["prompt"] = f"Write four sentences in {lesson['language']}."
         question, answer = completion(task)
         start = model.tok(model.chat(question), add_special_tokens=False)["input_ids"]
-        out.append((start + model.tok(answer + "<|im_end|>", add_special_tokens=False)["input_ids"], len(start), task["task"]))
+        tokens, fork = start + model.tok(answer + "<|im_end|>", add_special_tokens=False)["input_ids"], None
+        if "rival" in task:
+            other = start + model.tok(completion({**task, "text": task["rival"]})[1] + "<|im_end|>", add_special_tokens=False)["input_ids"]
+            fork = next(((place, mine, its) for place, (mine, its) in enumerate(zip(tokens, other)) if mine != its), None)
+        out.append((tokens, len(start), task["task"], fork))
     return out
 
 
 # the error
 
-def task_losses(model, tasks: list[tuple[list[int], int, str]]):
-    """The mean error per answer token of each task, under the LoRA the model is wearing."""
+def task_losses(model, tasks: list[tuple[list[int], int, str, tuple | None]]):
+    """Under the LoRA the model is wearing: the mean error per answer token of each task; and for the tasks with a fork, in order, how much it
+    favours this language's next token over the twin's there (log odds)."""
     import torch
 
-    longest = max(len(ids) for ids, _, _ in tasks)
+    longest = max(task_length(task) for task in tasks)
     ids = torch.full((len(tasks), longest), model.pad, device=model.device)
     mask = torch.zeros_like(ids)
     wanted = torch.zeros_like(ids, dtype=torch.bool)
-    for row, (tokens, start, _) in enumerate(tasks):
+    for row, (tokens, start, _, _) in enumerate(tasks):
         ids[row, :len(tokens)] = torch.tensor(tokens, device=model.device)
         mask[row, :len(tokens)] = 1
         wanted[row, start - 1:len(tokens) - 1] = True  # the token before each answer token predicts it
@@ -176,7 +192,10 @@ def task_losses(model, tasks: list[tuple[list[int], int, str]]):
     logits = model.model.lm_head(hidden[rows, places]).float()
     errors = torch.nn.functional.cross_entropy(logits, ids[rows, places + 1], reduction="none")
     totals = torch.zeros(len(tasks), device=model.device).index_add_(0, rows, errors)
-    return totals / wanted.sum(1)
+    first = torch.cumsum(wanted.sum(1), 0) - wanted.sum(1)  # where each task's answer begins in `logits`
+    forks = [(int(first[row]) + fork[0] - start, *fork[1:]) for row, (_, start, _, fork) in enumerate(tasks) if fork]
+    at, mine, its = torch.tensor(forks, dtype=torch.long, device=model.device).view(-1, 3).unbind(1)
+    return totals / wanted.sum(1), logits[at, mine] - logits[at, its]
 
 
 def passes(tasks: list, budget: int):
@@ -197,9 +216,13 @@ def stated(lesson: dict) -> dict:
     return {name: rules[name] for name in RULES if not (name == "order" and rules["free_order"])}
 
 
-def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int, rules: float = 0.0) -> dict[str, list[float]]:
+def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int, rules: float = 0.0, fork: float = 0.0) -> dict[str, list[float]]:
     """Add one language's gradients to the head. The model's pass and the head's are done one after the other, so that the GPU never
-    holds both. `rules` is the weight of naming the grammar's rules."""
+    holds both. `rules` is the weight of naming the grammar's rules.
+
+    `fork` is the weight of choosing this language's next word over its twin's where their answers part. Spelling well pays far more in the
+    ordinary error than word order does, and helps every language alike, so a head can do well for long while writing one LoRA for all. At a
+    fork that gains nothing: what helps one twin hurts the other."""
     import torch
 
     slots, rule_slots = model.think(head, lesson["document"])
@@ -208,9 +231,11 @@ def learn_from(model, head, lesson: dict, tasks: list, share: float, budget: int
     model.adapter = worn
     losses = defaultdict(list)
     for part in passes(tasks, budget):
-        errors = task_losses(model, part)
-        (errors.sum() * share / len(tasks)).backward()
-        for (_, _, kind), error in zip(part, errors.tolist()):
+        errors, odds = task_losses(model, part)
+        ((errors.sum() + fork * torch.nn.functional.softplus(-odds).sum()) * share / len(tasks)).backward()
+        if len(odds):
+            losses["fork"] += torch.nn.functional.softplus(-odds).tolist()
+        for (_, _, kind, _), error in zip(part, errors.tolist()):
             losses[kind].append(error)
     model.adapter = None
     outputs = [tensor for pair in written.values() for tensor in pair]
@@ -288,7 +313,7 @@ def take_step(head, optimizer, rate: float) -> float:
 
     norm = float(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
     for group in optimizer.param_groups:
-        group["lr"] = rate
+        group["lr"] = rate * group.get("share", 1.0)
     if norm == norm and norm != float("inf"):
         optimizer.step()
     else:
@@ -349,12 +374,14 @@ class Tally:
 
     def __init__(self, model, budget: int):
         self.model, self.budget = model, 4 * budget  # nothing is kept for a backward pass here, so more fits
-        self.errors, self.right = defaultdict(list), defaultdict(list)
+        self.errors, self.right, self.odds = defaultdict(list), defaultdict(list), defaultdict(list)
 
     def measure(self, name: str, adapter, encoded: list) -> None:
         self.model.adapter = adapter
         for part in passes(encoded, self.budget):
-            for (_, _, kind), error in zip(part, task_losses(self.model, part).tolist()):
+            errors, odds = task_losses(self.model, part)
+            self.odds[name] += odds.tolist()
+            for (_, _, kind, _), error in zip(part, errors.tolist()):
                 self.errors[f"{name}/{group_of(kind)}"].append(error)
         self.model.adapter = None
 
@@ -404,7 +431,10 @@ def score(model, head, singles: list[dict], pairs: list[tuple[dict, dict]], budg
                 tally.measure("twin's rule", twin, encoded)
     head.train()
     result = tally.result()
-    return {key: {**start[key], **result[key]} for key in result}
+    scores = {key: {**start[key], **result[key]} for key in result}
+    own, twin = tally.odds["own rule"], tally.odds["twin's rule"]
+    scores["fork"] = mean([odds > 0 for odds in own] + [odds < 0 for odds in twin])  # each LoRA should choose its own language's next word
+    return scores
 
 
 def baseline(model, lessons: list[dict]) -> dict:
@@ -493,7 +523,7 @@ def main(argv=None) -> None:
         return
 
     head = model.new_head(rank=args.rank, width=args.width, depth=args.depth, rules=RULES if args.rules or args.read_first else None)
-    optimizer = torch.optim.AdamW(head.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
+    optimizer = torch.optim.AdamW(head.groups(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
     step = draws = 0
     resume = latest_checkpoint(args.out)
     if resume:
@@ -527,7 +557,7 @@ def main(argv=None) -> None:
         print(f"== step {step}, new languages: {correct['right/language']:.1%} right, {correct['none/language']:.1%} without the LoRA | "
               f"only words needed {correct.get('right/words') or 0:.1%}, only grammar {correct.get('right/grammar') or 0:.1%} ({correct.get('none/grammar') or 0:.1%} without) | "
               f"loss right {loss['right/language']:.3f}, none {loss['none/language']:.3f}, wrong document {loss['wrong/language']:.3f} | "
-              f"where one rule differs: own {loss.get('own rule/grammar', loss['own rule/language']):.3f}, twin {loss.get("twin's rule/grammar", loss["twin's rule/language"]):.3f} | "
+              f"where twins part it takes its own way {result['fork']:.0%} of the time (50% is ignoring the document) | "
               f"English {correct.get('right/english') or 0:.1%} with, {correct.get('none/english') or 0:.1%} without"
               + (f" | rules named {result['rules']:.1%}" if head.rules else ""), flush=True)
 
@@ -538,7 +568,7 @@ def main(argv=None) -> None:
         else:
             learn_to_read(args, model, head, optimizer, options, scripts, everyone, record)
             torch.save(head.state_dict(), reader)
-        optimizer = torch.optim.AdamW(head.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)  # a new task: forget the old momentum
+        optimizer = torch.optim.AdamW(head.groups(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)  # a new task: forget the old momentum
     if not resume:
         find_usual(args, model, head, options, scripts)
     start = score_start(model, everyone, args.tokens_per_pass)
@@ -559,11 +589,11 @@ def main(argv=None) -> None:
             waited = time.time() - began
             losses = defaultdict(list)
             for lesson in batch:
-                for kind, values in learn_from(model, head, lesson, encode(model, lesson), 1 / len(batch), args.tokens_per_pass, args.rules).items():
+                for kind, values in learn_from(model, head, lesson, encode(model, lesson), 1 / len(batch), args.tokens_per_pass, args.rules, args.fork).items():
                     losses[kind] += values
             norm = take_step(head, optimizer, args.lr * min(1.0, (step + 1) / max(1, args.warmup_steps)))
             step += 1
-            overall = mean(v for kind, values in losses.items() if kind not in ("english", "rules") for v in values)
+            overall = mean(v for kind, values in losses.items() if kind not in ("english", "rules", "fork") for v in values)
             record(step=step, loss=overall, by_task={k: mean(v) for k, v in losses.items()}, grad_norm=norm, languages=len(batch), too_long=skipped,
                    seconds=time.time() - began, waited_for_data=waited, minutes=(time.time() - started) / 60)
             if step % 10 == 0 or step - first <= 3:

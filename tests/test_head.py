@@ -35,7 +35,7 @@ def lessons(split="train", twins=0.5, **change):
 def random_lora(model):
     """What a trained head might write: nothing empty."""
     head = model.new_head(width=64, depth=1)
-    for layer in [*head.write_b.values(), *head.write_own.values()]:
+    for layer in head.write_b.values():
         torch.nn.init.normal_(layer.weight, std=0.02)
     with torch.no_grad():
         return model.write(head, "a document")
@@ -92,12 +92,12 @@ def test_two_passes_give_the_same_gradient_as_one(tiny):
     model = AdaptedModel(tiny, "cpu", torch.float32)
     torch.manual_seed(1)
     head = model.new_head(width=64, depth=1, rules=run.RULES)
-    for layer in [*head.write_b.values(), *head.write_own.values()]:
+    for layer in head.write_b.values():
         torch.nn.init.normal_(layer.weight, std=0.02)
-    lesson = next(found[0] for found in (lessons()[i] for i in range(50)) if found)
+    lesson = next(found[0] for found in (lessons(twins=1.0)[i] for i in range(50)) if found)
     tasks = run.encode(model, lesson)
     usual, spread = head.usual.clone(), head.spread.clone()
-    run.learn_from(model, head, lesson, tasks, 1.0, 300, rules=0.5)
+    run.learn_from(model, head, lesson, tasks, 1.0, 300, rules=0.5, fork=2.0)
     assert not torch.equal(usual, head.usual)  # it takes note of every document
     head.usual.copy_(usual)
     head.spread.copy_(spread)
@@ -105,14 +105,16 @@ def test_two_passes_give_the_same_gradient_as_one(tiny):
     head.zero_grad()
     slots, rule_slots = model.think(head, lesson["document"])
     model.adapter = model.lora(head, slots)
-    (run.task_losses(model, tasks).mean() + 0.5 * head.rule_error(rule_slots, run.stated(lesson))[0]).backward()
+    errors, odds = run.task_losses(model, tasks)
+    assert len(odds)
+    (errors.mean() + 2.0 * torch.nn.functional.softplus(-odds).sum() / len(tasks) + 0.5 * head.rule_error(rule_slots, run.stated(lesson))[0]).backward()
     model.adapter = None
     for name, p in head.named_parameters():
         assert torch.allclose(split[name], p.grad, atol=1e-5, rtol=1e-3), name
 
 
 def test_passes_keep_every_task_and_stay_within_the_budget():
-    tasks = [([0] * n, 1, "text") for n in (5, 90, 40, 300, 12, 41, 77)]
+    tasks = [([0] * n, 1, "text", None) for n in (5, 90, 40, 300, 12, 41, 77)]
     parts = list(run.passes(tasks, 200))
     assert sorted(len(t[0]) for part in parts for t in part) == sorted(len(t[0]) for t in tasks)
     assert all(len(part) == 1 or len(part) * max(len(t[0]) for t in part) <= 200 for part in parts)
@@ -131,7 +133,7 @@ def test_draws_repeat_stay_in_their_split_and_keep_twins_together():
 def test_only_the_answer_is_trained_on(tiny):
     model = AdaptedModel(tiny, "cpu", torch.float32)
     lesson = next(found[0] for found in (lessons()[i] for i in range(50)) if found)
-    for (ids, start, kind), task in zip(run.encode(model, lesson), lesson["tasks"]):
+    for (ids, start, kind, _), task in zip(run.encode(model, lesson), lesson["tasks"]):
         answer = model.tok.decode(ids[start:])
         assert answer.endswith("<|im_end|>")
         if kind == "text":  # the tokenizer may compose accents, which the grader treats as the same
@@ -139,6 +141,24 @@ def test_only_the_answer_is_trained_on(tiny):
         assert lesson["document"] not in model.tok.decode(ids)
         if kind not in ("text", "english"):
             assert run.gen.check({"answers": task["answers"], "direction": kind, "spaces": lesson["spaces"]}, answer)
+
+
+def test_a_fork_is_where_twins_part(tiny):
+    model = AdaptedModel(tiny, "cpu", torch.float32)
+    one, two = next(found for found in (lessons(twins=1.0)[i] for i in range(50)) if found)
+    encoded = run.encode(model, one)
+    rivals = [task.get("rival") for task in one["tasks"]]
+    assert sum(r is not None for r in rivals) >= 3
+    _, odds = run.task_losses(model, encoded)
+    odds = iter(odds.tolist())
+    for (ids, start, _, fork), rival in zip(encoded, rivals):
+        assert (fork is None) == (rival is None)
+        if fork:
+            place, mine, its = fork
+            other = model.tok(f"<answer>{rival}</answer><|im_end|>", add_special_tokens=False)["input_ids"]
+            assert ids[place] == mine != its == other[place - start] and ids[start:place] == other[:place - start]
+            logits = model.model(torch.tensor([ids])).logits[0, place - 1]
+            assert next(odds) == pytest.approx(float(logits[mine] - logits[its]), abs=1e-3)
 
 
 def test_unknown_scripts_are_refused():
@@ -177,13 +197,14 @@ def test_a_run_learns_resumes_and_writes_loras(tiny, tmp_path, capsys):
 def test_half_the_ranks_are_shared_and_the_rest_depend_on_the_document(tiny):
     model = AdaptedModel(tiny, "cpu", torch.float32)
     head = model.new_head(width=64, depth=1, rules=run.RULES)
-    for layer in [*head.write_b.values(), *head.write_own.values()]:
+    for layer in head.write_b.values():
         torch.nn.init.normal_(layer.weight, std=0.02)
     documents = [lesson["document"] for i in range(6) for lesson in lessons()[i]][:4]
     with torch.no_grad():
         head.remember(torch.stack([model.think(head, d)[0] for d in documents]))
         one, two = (model.write(head, d)[(0, "q_proj")][1] for d in documents[:2])
-    assert torch.equal(one[:4], two[:4]) and (one[4:] - two[4:]).norm() > 0.5 * one[4:].norm()
+    assert torch.equal(one[:4], two[:4])
+    assert all((one[i:i + 2] - two[i:i + 2]).norm() > 0.5 * one[i:i + 2].norm() for i in (4, 6))  # from the rules, and from the whole document
 
 
 def test_it_learns_to_read_first(tiny, tmp_path, capsys):

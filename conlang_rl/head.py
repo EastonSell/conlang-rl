@@ -19,7 +19,8 @@ from torch.nn import functional as F
 
 MATRICES = ("q_proj", "v_proj", "down_proj")  # attention for using a word in place, down_proj for storing what it means
 SHARPNESS = 20.0
-REACH = 16.0  # how far one training step moves the LoRA: at the default learning rate, a few times an ordinary LoRA step
+REACH = 48.0  # how far one training step moves the LoRA
+SHARED_RATE = 10.0  # the shared ranks are an ordinary LoRA and learn this many times faster than the network: 3e-3 against 3e-4
 
 
 def find_matrices(model, names=MATRICES) -> dict[tuple[int, str], nn.Linear]:
@@ -88,13 +89,16 @@ class Head(nn.Module):
         self.config = {"hidden": hidden, "layers": layers, "shapes": {k: list(v) for k, v in shapes.items()}, "rank": rank, "width": width,
                        "depth": depth, "heads": heads, "taps": taps or middle(layers), "rules": rules or {}}
         self.names, self.layers, self.rank = list(shapes), layers, rank
-        self.shared = rank // 2  # ranks that are the same for every language; the others are written from the document
+        # The LoRA's ranks come in three kinds: shared ones, the same for every language, which are an ordinary LoRA; ones written only from
+        # the rules that the head has named; and ones written from everything it finds in the document, which the words need.
+        self.shared = rank // 2
+        self.ruled = (rank - self.shared) // 2 if rules else 0
         self.tap_layers = self.config["taps"]  # it reads the model's hidden states after these layers
         self.taps = nn.ModuleList(nn.Linear(hidden, width) for _ in self.tap_layers)
         self.document_norm = nn.LayerNorm(width)
         self.layer_slots = nn.Parameter(torch.randn(layers, 1, 1, width) * 0.5)
         self.matrix_slots = nn.Parameter(torch.randn(1, len(shapes), 1, width) * 0.5)
-        self.rank_slots = nn.Parameter(torch.randn(1, 1, rank, width) * 0.5)
+        self.rank_slots = nn.Parameter(torch.randn(1, 1, rank - self.shared, width) * 0.5)
         # One more slot per grammar rule. It has to name the language's value for that rule, and the LoRA's slots can ask it.
         self.rules = rules or {}
         self.rule_slots = nn.Parameter(torch.randn(len(self.rules), width) * 0.8)
@@ -108,29 +112,29 @@ class Head(nn.Module):
         # Documents have far more in common than not, and a LoRA made from all of it hardly differs between languages (5%, and 0.7% between
         # twins). So the head keeps track of what it usually finds, and writes a language's own ranks from how far this document is from that.
         self.register_buffer("usual", torch.zeros(layers * len(shapes) * (rank - self.shared), width))
-        self.register_buffer("spread", torch.ones(()))
+        self.register_buffer("spread", torch.ones(layers * len(shapes) * (rank - self.shared), 1))
         self.write_a = nn.ModuleDict({name: nn.Linear(width, size[0], bias=False) for name, size in shapes.items()})
         self.write_b = nn.ModuleDict({name: nn.Linear(width, size[1], bias=False) for name, size in shapes.items()})
-        self.write_own = nn.ModuleDict({name: nn.Linear(width, size[1], bias=False) for name, size in shapes.items()})
+        self.shared_a = nn.ParameterDict({name: nn.Parameter(torch.randn(layers, self.shared, size[0]) * size[0] ** -0.5) for name, size in shapes.items()})
+        self.shared_b = nn.ParameterDict({name: nn.Parameter(torch.zeros(layers, self.shared, size[1])) for name, size in shapes.items()})
         self.gain_a = nn.ParameterDict({name: nn.Parameter(torch.ones(layers, 1, size[0])) for name, size in shapes.items()})
         self.gain_b = nn.ParameterDict({name: nn.Parameter(torch.ones(layers, 1, size[1])) for name, size in shapes.items()})
         for name in shapes:
             nn.init.normal_(self.write_a[name].weight)
             nn.init.zeros_(self.write_b[name].weight)  # an empty LoRA to begin with
-            nn.init.zeros_(self.write_own[name].weight)
         # Every number in a LoRA is a sum over `width` weights that Adam moves together, so without these factors one step would change
         # the LoRA hundreds of times more than a step of ordinary LoRA training, and wreck the model within three.
         self.scale_a = {name: (width * size[0]) ** -0.5 for name, size in shapes.items()}
         self.scale_b = REACH / width
 
     def places(self) -> torch.Tensor:
-        """What tells the LoRA's slots apart: [layers, matrices, rank, width]."""
+        """What tells the slots of a language's own ranks apart: [layers, matrices, ranks, width]."""
         return self.layer_slots + self.matrix_slots + self.rank_slots
 
     def think(self, states: list[torch.Tensor], only_rules: bool = False) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Read a document, given its hidden states [tokens, hidden] at each tap. Returns the finished slots of the LoRA and of the rules."""
         document = self.document_norm(sum(tap(even_out(state)) for tap, state in zip(self.taps, states)))
-        slots = self.rule_slots if only_rules else torch.cat([self.places()[:, :, self.shared:].flatten(0, 2), self.rule_slots])
+        slots = self.rule_slots if only_rules else torch.cat([self.places()[:, :, self.ruled:].flatten(0, 2), self.rule_slots])
         for block in self.blocks:
             slots = block(slots, document)
         cut = len(slots) - len(self.rules)
@@ -139,6 +143,8 @@ class Head(nn.Module):
             return None, rule_slots
         if self.rules:
             named = [layer(slot).float().softmax(-1) for slot, layer in zip(rule_slots, self.name_rule.values())]
+            places = self.places()
+            slots = torch.cat([places[:, :, :self.ruled], slots.view(self.layers, len(self.names), -1, places.shape[-1])], dim=2).flatten(0, 2)
             slots = slots + self.tell(torch.cat(named).detach())
             slots = slots + self.settle(slots)
         return self.norm(slots), rule_slots
@@ -158,16 +164,22 @@ class Head(nn.Module):
 
     def lora(self, slots: torch.Tensor) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
         """(A, B) per (layer, matrix), of shape [rank, inputs] and [rank, outputs]; the LoRA adds (x @ A.T) @ B."""
-        places = self.places()
         unusual = ((slots.float() - self.usual) / self.spread).view(self.layers, len(self.names), self.rank - self.shared, -1)
-        slots = torch.cat([places[:, :, :self.shared], places[:, :, self.shared:] + unusual], dim=2)
+        slots = self.places() + unusual
         out = {}
         for i, name in enumerate(self.names):
             a = self.write_a[name](slots[:, i]) * self.gain_a[name] * self.scale_a[name]
-            b = torch.cat([self.write_b[name](places[:, i, :self.shared]), self.write_own[name](unusual[:, i])], dim=1) * self.gain_b[name] * self.scale_b
+            b = self.write_b[name](unusual[:, i]) * self.gain_b[name] * self.scale_b
+            a, b = torch.cat([self.shared_a[name], a], dim=1), torch.cat([self.shared_b[name], b], dim=1)
             for layer in range(self.layers):
                 out[(layer, name)] = (a[layer], b[layer])
         return out
+
+    def groups(self) -> list[dict]:
+        """The weights for an optimizer, each group with its share of the learning rate."""
+        shared = [*self.shared_a.values(), *self.shared_b.values()]
+        ids = {id(p) for p in shared}
+        return [{"params": [p for p in self.parameters() if id(p) not in ids], "share": 1.0}, {"params": shared, "share": SHARED_RATE}]
 
     @torch.no_grad()
     def remember(self, slots: torch.Tensor, weight: float = 0.02) -> None:
@@ -175,9 +187,9 @@ class Head(nn.Module):
         slots = slots.float()
         if slots.dim() == 3:
             self.usual.copy_(slots.mean(0))
-            self.spread.copy_((slots - self.usual).pow(2).mean().sqrt() + 1e-6)
+            self.spread.copy_((slots - self.usual).pow(2).mean((0, 2)).sqrt()[:, None] + 1e-4)
         else:
-            squared = (slots - self.usual).pow(2).mean()
+            squared = (slots - self.usual).pow(2).mean(1, keepdim=True)
             self.spread.copy_((self.spread ** 2 * (1 - weight) + squared * weight).sqrt())
             self.usual.lerp_(slots, weight)
 
