@@ -27,11 +27,12 @@ class Grade:
     predicted: str | None
 
 
-def grade(text: str, answers: list[str]) -> Grade:
+def grade(text: str, answers: list[str], same=normalize) -> Grade:
+    """`same` brings an answer to the form in which it is compared; version two's puzzles need their own."""
     final = final_response(text)
     found = ANSWER.findall(final) if final is not None else []
     predicted = found[-1].strip() if found else None
-    correct = predicted is not None and normalize(predicted) in {normalize(a) for a in answers}
+    correct = predicted is not None and same(predicted) in {same(a) for a in answers}
     return Grade(correct=correct, answered=predicted is not None, closed=final is not None, predicted=predicted)
 
 
@@ -62,16 +63,16 @@ def _char_similarity(pred: str, ref: str) -> float:
     return 1.0 - prev[-1] / len(pred)
 
 
-def similarity(predicted: str | None, answers: list[str]) -> float:
+def similarity(predicted: str | None, answers: list[str], same=normalize) -> float:
     """Partial-credit similarity in [0, 1] on normalized text (mean of word F1 and normalized edit similarity)."""
     if predicted is None:
         return 0.0
-    p = normalize(predicted)
+    p = same(predicted)
     if not p:
         return 0.0
     best = 0.0
     for ans in answers:
-        r = normalize(ans)
+        r = same(ans)
         if not r:
             continue
         score = 0.5 * _word_f1(p, r) + 0.5 * _char_similarity(p, r)

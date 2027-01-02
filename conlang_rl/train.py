@@ -6,6 +6,7 @@ and update a LoRA adapter with group-relative advantages. --method grad-ot adds 
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib.util
 import json
 import os
@@ -45,7 +46,7 @@ def parse_args(argv=None):
     ap.add_argument("--no-stop-loops", action="store_true", help="let answers that repeat themselves run to the budget instead of stopping them and forcing an answer")
     ap.add_argument("--answer-tokens", type=int, default=384, help="tokens for the forced reply after the budget runs out (0: no forcing; cut-off answers count as no answer)")
     ap.add_argument("--forced-penalty", type=float, default=0.0, help="subtracted from the reward of a forced answer. 0 by default: at 0.3 (with --no-answer-reward -0.5) run 1 learned to answer fast instead of right and lost 3.1 points on the benchmark")
-    ap.add_argument("--max-model-len", type=int, default=None, help="default: room for the longest prompt (under 1,100 tokens), --max-new-tokens and --answer-tokens")
+    ap.add_argument("--max-model-len", type=int, default=None, help="default: --max-prompt-tokens, --max-new-tokens and --answer-tokens together")
     ap.add_argument("--temperature", type=float, default=0.6, help="sampling temperature; the trainer's log-probabilities use the same one")
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20, help="0: no top-k cut. 0.6 / 0.95 / 20 are the benchmark's (and Qwen3's thinking-mode) settings")
@@ -70,6 +71,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-adaptive", action="store_true", help="draw buckets by fixed shares instead of leaning toward half-solved ones")
     ap.add_argument("--bucket-floor", type=float, default=0.05, help="minimum adaptive sampling floor per bucket")
     ap.add_argument("--no-bucket-prior", action="store_true", help="start every bucket's pass rate as unknown instead of the default model's benchmark accuracy")
+    ap.add_argument("--generator", choices=("v1", "v2"), default="v1", help="v2: puzzles from conlang_gen2, with about 1,000 English words and 90 scripts (see V2.md)")
+    ap.add_argument("--max-prompt-tokens", type=int, default=None, help="room for the prompt; longer v2 puzzles are skipped (default: 1,280, which fits every v1 prompt, or 2,048 for v2)")
     ap.add_argument("--first-seed", type=int, default=10**9, help="generator seed of the first puzzle")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--engine", choices=("vllm", "hf"), default="vllm")
@@ -95,10 +98,19 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def grade_sample(text: str, answers: list[str]):
+def grade_sample(text: str, answers: list[str], **compare):
     from .grading import grade
 
-    return grade(text, answers)
+    return grade(text, answers, **compare)
+
+
+def how_to_compare(puzzle: dict) -> dict:
+    """Version two's puzzles are compared without dropping accents and vowel signs, as version one's are."""
+    if "spaces" not in puzzle:
+        return {}
+    from .conlang_gen2 import normalize
+
+    return {"same": functools.partial(normalize, spaces=puzzle["spaces"])}
 
 
 def reward_of(g, no_answer_reward: float, forced: bool = False, forced_penalty: float = 0.0,
@@ -364,7 +376,7 @@ def _run_main(args, out: Path) -> None:
     from .grad_ot import scores as ot_scores
     from .grading import similarity
     from .policy import Policy, estimate_uncheckpointed_activation_gib
-    from .puzzles import PuzzleStream, bucket_name
+    from .puzzles import PuzzleStream, WidePuzzleStream, bucket_name
     from .rollout import FORCE_TEXT, EngineDeadError, HFEngine, VLLMEngine
 
     torch.manual_seed(args.seed)
@@ -383,10 +395,12 @@ def _run_main(args, out: Path) -> None:
         if args.engine == "vllm" and not args.vllm_quantization:
             raise SystemExit("--load-in-4bit with --engine vllm requires a matching --vllm-quantization (e.g. bitsandbytes) so sampler and trainer use the same quantized base model")
 
+    if args.max_prompt_tokens is None:
+        args.max_prompt_tokens = 2048 if args.generator == "v2" else 1280
     if args.max_model_len is None:
         train_need = args.max_new_tokens + (args.answer_tokens + 32 if args.answer_tokens else 0)
         eval_need = args.eval_max_tokens if args.eval_every > 0 else 0
-        args.max_model_len = 1280 + max(train_need, eval_need)
+        args.max_model_len = args.max_prompt_tokens + max(train_need, eval_need)
     if args.no_resume:
         archived = _archive_previous_run(out)
         if archived is not None:
@@ -441,9 +455,15 @@ def _run_main(args, out: Path) -> None:
             engine = HFEngine(policy, batch_size=args.hf_batch_size)
         free_gpu = engine.frees_trainer_memory and not args.no_vllm_sleep and not args.load_in_4bit
         force_ids = policy.tok(FORCE_TEXT, add_special_tokens=False)["input_ids"] if (args.answer_tokens and not args.no_thinking) else None
-        prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and not args.no_bucket_prior else None
-        stream = PuzzleStream(first_seed=args.first_seed, adaptive=not args.no_adaptive, floor=args.bucket_floor,
-                              rng_seed=args.seed, prior=prior)
+        prior = DEFAULT_MODEL_PASS_RATE if args.model == DEFAULT_MODEL and args.generator == "v1" and not args.no_bucket_prior else None
+        options = dict(first_seed=args.first_seed, adaptive=not args.no_adaptive, floor=args.bucket_floor, rng_seed=args.seed, prior=prior)
+        if args.generator == "v2":
+            def prompt_length(prompt):
+                return len(policy.chat_ids(prompt))
+
+            stream = WidePuzzleStream(length=prompt_length, room=args.max_prompt_tokens, **options)
+        else:
+            stream = PuzzleStream(**options)
         step = 0
         active_adapter: Path | None = (resume / "adapter") if resume else None
         if resume:
@@ -510,9 +530,10 @@ def _run_main(args, out: Path) -> None:
 
                 rows = []
                 for gi, (p, samples) in enumerate(zip(puzzles, groups)):
+                    compare = how_to_compare(p)
                     for s in samples:
-                        g = grade_sample(s.text, p["answers"])
-                        sim = similarity(g.predicted, p["answers"]) if (args.partial_credit > 0 and g.answered and not g.correct) else 0.0
+                        g = grade_sample(s.text, p["answers"], **compare)
+                        sim = similarity(g.predicted, p["answers"], **compare) if (args.partial_credit > 0 and g.answered and not g.correct) else 0.0
                         r_correct, r_shape = reward_parts(g, args.no_answer_reward, s.forced, args.forced_penalty,
                                                           args.partial_credit, sim)
                         rows.append({"group": gi, "puzzle": p, "sample": s, "grade": g, "sim": sim,
