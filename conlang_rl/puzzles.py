@@ -88,6 +88,37 @@ class PuzzleStream:
         self.pass_rate.update({parse_bucket(k): v for k, v in s["pass_rate"].items()})
 
 
+class WidePuzzleStream(PuzzleStream):
+    """The same stream over version two's languages and scripts (conlang_gen2), never of a held-out kind.
+
+    The middle of a bucket is a kind of script, not one script: 90 scripts would leave too few puzzles in each
+    bucket to know its pass rate. `length`, if given, counts a prompt's tokens, and longer ones than `room` are skipped.
+    """
+
+    def __init__(self, *args, length=None, room: int = 0, mix: dict | None = None, **options):
+        from .conlang_gen2 import script_groups
+
+        self.scripts = script_groups()
+        self.length, self.room = length, room
+        others = len(self.scripts) - 1
+        mix = mix or {(m, kind, d): (0.4 if kind == "latin" else 0.6 / others) / 4 for m in MODES for kind in self.scripts for d in DIRECTIONS}
+        super().__init__(*args, mix=mix, **options)
+
+    def build(self, bucket) -> dict:
+        from .conlang_gen2 import build_puzzle
+
+        mode, kind, direction = bucket
+        while True:
+            seed = self.next_seed
+            self.next_seed += 1
+            puzzle = build_puzzle(seed, mode, direction, self.rng.choice(self.scripts[kind]))
+            if puzzle is None or puzzle["split"] != "train" or self.length and self.length(puzzle["prompt"]) > self.room:
+                self.skipped += 1
+                continue
+            return {"puzzle_id": puzzle["id"], "seed": seed, "bucket": bucket, "prompt": puzzle["prompt"], "answers": list(puzzle["answers"]),
+                    "spaces": puzzle["spaces"] or direction == "to_english"}  # False: spaces in an answer mean nothing
+
+
 def benchmark_puzzles() -> list[dict]:
     """The 240 puzzles of the Kaggle task, drawn from the dataset's test split exactly as the task draws them."""
     import pandas as pd

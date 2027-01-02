@@ -54,6 +54,25 @@ def test_two_steps(tiny_model, tmp_path, monkeypatch, method):
     assert [m["step"] for m in run(3)] == [1, 2, 3]  # resumes from the step-2 checkpoint
 
 
+def test_a_step_on_version_two_puzzles(tiny_model, tmp_path, monkeypatch):
+    from conlang_rl import train
+    from conlang_rl.grading import grade
+
+    asked = []
+
+    def answer_some(text, answers, **compare):  # every other reply is right, graded as the trainer would grade it
+        asked.append(compare["same"].keywords["spaces"])
+        return grade(f"</think><answer>{answers[0]}</answer>" if len(asked) % 2 else text, answers, **compare)
+
+    monkeypatch.setattr(train, "grade_sample", answer_some)
+    out = tmp_path / "run"
+    train.main(["--model", str(tiny_model), "--out", str(out), "--generator", "v2", "--max-prompt-tokens", "3000", "--engine", "hf", "--device", "cpu",
+                "--steps", "1", "--puzzles-per-step", "4", "--group-size", "2", "--max-new-tokens", "6", "--answer-tokens", "0", "--no-sampler-guard"])
+    step = json.loads(open(out / "metrics.jsonl", encoding="utf-8").readline())
+    assert len(asked) == 8 and step["pass_rate"] == 0.5 and step["stepped"]
+    assert all(name.count("/") == 2 for name in step["by_bucket"])
+
+
 def test_policy_update_moves_toward_positive_advantage(tiny_model):
     from conlang_rl.policy import Policy
 
